@@ -8,6 +8,18 @@ enablePlugins(ScalaNativePlugin)
 
 Compile / unmanagedSourceDirectories += baseDirectory.value / "samples" / "scala"
 
+lazy val ApiDoc = config("apiDoc").extend(Compile).hide
+
+ivyConfigurations += ApiDoc
+
+inConfig(ApiDoc)(Defaults.compileSettings)
+
+ApiDoc / sourceDirectory := (Compile / sourceDirectory).value
+ApiDoc / dependencyClasspath := (Compile / dependencyClasspath).value
+ApiDoc / doc / scalacOptions := Seq("-project", name.value)
+ApiDoc / doc / target := baseDirectory.value / "docs"
+Compile / doc := (ApiDoc / doc).value
+
 libraryDependencies += "dev.zio" %%% "zio" % "2.1.21"
 libraryDependencies += "io.github.cquiroz" %%% "scala-java-time" % "2.6.0"
 
