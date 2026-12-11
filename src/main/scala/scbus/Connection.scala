@@ -392,7 +392,9 @@ final class Connection private (
     )
     // One service instance has one attachment, even when it supplies several interfaces.
     val grouped = entries.foldLeft(
-      Vector.empty[(DBusInterface, Vector[(DBusInterface, InterfaceDef[DBusInterface])])]
+      Vector.empty[
+        (DBusInterface, Vector[(DBusInterface, InterfaceDef[DBusInterface])])
+      ]
     ) { (groups, entry) =>
       val index = groups.indexWhere(group => group._1 eq entry._1)
       if index < 0 then groups :+ (entry._1 -> Vector(entry))

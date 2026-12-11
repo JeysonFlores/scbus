@@ -270,7 +270,10 @@ object Property:
       Some((service, value) => set(service, value.asInstanceOf[V]))
     )
 
-  def readWrite[A <: DBusInterface, V: Codec](name: String, change: ChangePolicy)(
+  def readWrite[A <: DBusInterface, V: Codec](
+      name: String,
+      change: ChangePolicy
+  )(
       get: A => V,
       set: (A, V) => Unit
   ): Property[A] =
@@ -347,7 +350,8 @@ final class InterfaceDef[A <: DBusInterface](
     s"""<node><interface name="$name">$methodXml$propertyXml$signalXml</interface></node>"""
 
 object InterfaceDef:
-  inline given derivedBinding[A <: DBusInterface]: InterfaceDef[A] = derived[A]()
+  inline given derivedBinding[A <: DBusInterface]: InterfaceDef[A] =
+    derived[A]()
 
   /** Validates the annotated contract at compile time and builds its dispatch
     * and introspection metadata.
