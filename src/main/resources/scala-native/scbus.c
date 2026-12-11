@@ -126,7 +126,6 @@ static void signal_received(GDBusConnection *connection, const char *sender,
     ScSubscription *subscription = data;
     ScEvent *event = g_new0(ScEvent, 1);
     event->subscription = subscription->id;
-    event->sender = g_strdup(sender);
     event->body = g_variant_ref(body);
     g_queue_push_tail(&subscription->owner->events, event);
 }

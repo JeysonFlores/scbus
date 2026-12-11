@@ -155,14 +155,15 @@ final class Connection private (handle: Handle, runtime: Runtime[Any], scope: Sc
       val interface = text(Native.scbus_event_interface(event))
       val member = text(Native.scbus_event_member(event))
       val body = Native.scbus_event_body(event)
+      val isPropertyCall = interface == "org.freedesktop.DBus.Properties"
       val targetInterface =
-        if interface == "org.freedesktop.DBus.Properties" then
+        if isPropertyCall then
           children(body)(values => summon[Codec[String]].read(values.head))
         else interface
       val entry = gate.synchronized(exports.get((path, targetInterface)))
         .getOrElse(throw DBusException(DBusError.Remote(
           "org.freedesktop.DBus.Error.UnknownInterface", targetInterface)))
-      if interface == "org.freedesktop.DBus.Properties" then
+      if isPropertyCall then
         ZIO.attemptBlocking(propertyCall(entry, member, body))
       else
         entry.definition.methods.find(_.name == member)

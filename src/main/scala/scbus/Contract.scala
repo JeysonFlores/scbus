@@ -85,9 +85,10 @@ final class SignalBinding[A <: DBusObject](
 ):
   private[scbus] def describe(service: A): Signal[?] =
     val property = field(service)
-    if property.nameOverride.exists(_ != declaration.name) then
+    property.nameOverride.filter(_ != declaration.name).foreach { name =>
       throw DBusException(DBusError.Encoding(
-        s"Use an inferred field type for the configured signal name ${property.nameOverride.get}"))
+        s"Use an inferred field type for the configured signal name $name"))
+    }
     Signal.of(declaration.name, declaration.arguments, property.argumentNames)
 
 private[scbus] final class ObjectBinding(

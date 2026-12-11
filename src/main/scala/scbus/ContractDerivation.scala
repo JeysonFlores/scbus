@@ -28,9 +28,10 @@ private object ContractDerivation:
         case value => value
       }
       case Block(statements, result) =>
-        val locals = statements.collect { case definition: ValDef =>
-          definition.rhs.map(definition.symbol -> _)
-        }.flatten.toMap
+        val locals = statements.iterator.flatMap {
+          case definition: ValDef => definition.rhs.map(definition.symbol -> _)
+          case _ => None
+        }.toMap
         def resolve(value: Term): Term = locals.get(value.symbol).fold(value)(resolve)
         annotationArguments(result).map(resolve)
       case Inlined(_, _, value) => annotationArguments(value)
@@ -197,8 +198,7 @@ private object ContractDerivation:
               (service, sender, args) => zio.ZIO.attempt($contextual(service, sender, args))) }
 
     def property(members: List[(Symbol, Term)], wire: String): Expr[Property[A]] =
-      val getters = members.filter { (member, _) => signature(member)._1.isEmpty }
-      val setters = members.filter { (member, _) => signature(member)._1.nonEmpty }
+      val (getters, setters) = members.partition { (member, _) => signature(member)._1.isEmpty }
       if getters.size > 1 || setters.size > 1 then
         report.errorAndAbort(s"Duplicate accessor for property $wire")
       val access = (getters.nonEmpty, setters.nonEmpty) match
