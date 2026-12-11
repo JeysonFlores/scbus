@@ -60,6 +60,9 @@ trait Reply[-A]:
   def succeeded(value: A): Unit
   def failed(error: DBusError): Unit
 
+/** Maps a Scala value to one complete D-Bus type. Encoding returns an owned
+  * native reference. Decoding borrows the input for the duration of the call.
+  */
 trait Codec[A]:
   def signature: String
   private[scbus] def encode(value: A): Handle
@@ -78,6 +81,9 @@ trait Codec[A]:
         throw DBusException(DBusError.Decoding(error.toString))
 
 object Codec:
+  /** Derives a positional D-Bus struct in case-class field order. Each field
+    * must have a codec available at compile time.
+    */
   inline def derived[A](using mirror: Mirror.ProductOf[A]): Codec[A] =
     ${ ContractDerivation.structCodec[A]('mirror) }
 
@@ -207,6 +213,9 @@ object Codec:
   private[scbus] def untyped[A](codec: Codec[A]): Codec[Any] =
     codec.asInstanceOf[Codec[Any]]
 
+/** Describes a sequence of message fields. The signature concatenates their
+  * wire types, while the native message body wraps them in a GLib tuple.
+  */
 final class Arguments[A] private[scbus] (
     private[scbus] val codecs: Vector[Codec[Any]],
     private[scbus] val unpack: A => Vector[Any],
@@ -352,6 +361,7 @@ object Signature:
       index = end
     result.result()
 
+/** Holds a runtime-typed D-Bus value without retaining a native reference. */
 final class Variant private (
     val signature: Signature,
     private val contents: String

@@ -63,6 +63,7 @@ private object ContractDerivation:
         .of[SignalProperty[?]])
     }
 
+  // Named annotation arguments can arrive as references to compiler-generated locals.
   private def annotationArguments(using quotes: Quotes)(
       term: quotes.reflect.Term
   ): List[quotes.reflect.Term] =
@@ -137,6 +138,7 @@ private object ContractDerivation:
         '{ $make(None) }
       case '{ Some[String]($value) } =>
         val wire = checkedSignalName(value.valueOrAbort)
+        // Keep the override in the field's inferred type for later interface and proxy derivation.
         val constant = ConstantType(StringConstant(wire))
         val signalType = Refinement(
           TypeRepr.of[SignalProperty[Args]],
@@ -347,6 +349,7 @@ private object ContractDerivation:
     def method(member: Symbol, marker: Term): Expr[Method[A]] =
       val (parameters, result, parens) = signature(member)
       val name = Expr(wireName(marker, Some(member.name)))
+      // The transport supplies the sender, and the generated call inserts it at the declared position.
       val senderIndex = parameters.indexWhere(_._2 =:= TypeRepr.of[UniqueName])
       val wire = parameters.filterNot(_._2 =:= TypeRepr.of[UniqueName])
       if parameters.size - wire.size > 1 then
@@ -713,6 +716,7 @@ private object ContractDerivation:
         )
     }
 
+    // Capture descriptors when the proxy is built so invocation only runs the generated operation.
     def builder(definition: Expr[InterfaceDef[A]]): Expr[Any] =
       val operations = methods.map { (name, wire, _, _) =>
         '{

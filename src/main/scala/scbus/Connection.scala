@@ -8,6 +8,7 @@ import zio.{Runtime, Scope, Unsafe, ZEnvironment, ZIO, ZIOAppDefault}
 
 trait Registration extends AutoCloseable
 
+/** Opens connections that close with the application's ZIO scope. */
 final class DBusApplication private[scbus] (
     runtime: Runtime[Any],
     scope: Scope
@@ -124,6 +125,7 @@ final class Connection private (
             System.err.println(s"scbus: signal handler failed: $error")
         next = takeNext()
 
+    // Reset the drain flag under the same lock as enqueue so an arrival can start a new drain.
     private def takeNext(): Option[A] = synchronized {
       if active && pending.nonEmpty then Some(pending.dequeue())
       else
@@ -153,6 +155,7 @@ final class Connection private (
       ()
     }
 
+  // Retain the handle under the gate so the operation can run while close releases the owner's reference.
   private def withHandle[A](use: Handle => A): A =
     gate.synchronized {
       requireOpen()
@@ -178,6 +181,7 @@ final class Connection private (
     )
 
   private def pollOnce(): Unit =
+    // Release the gate before entering GLib's blocking wait so close can wake it.
     val polling = gate.synchronized {
       if open then
         Native.scbus_ref(handle)
@@ -370,6 +374,9 @@ final class Connection private (
   ): Registration =
     exportObject(path, ExportBinding(service, definition))
 
+  /** Exports several interfaces at one path. Closing the registration removes
+    * the interfaces added by this call.
+    */
   def exportObject(
       path: ObjectPath,
       bindings: ExportBinding[?]*
@@ -383,6 +390,7 @@ final class Connection private (
       entries.map(_._2.name).distinct.size == entries.size,
       "Duplicate interfaces on exported object"
     )
+    // One service instance has one attachment, even when it supplies several interfaces.
     val grouped = entries.foldLeft(
       Vector.empty[(DBusObject, Vector[(DBusObject, InterfaceDef[DBusObject])])]
     ) { (groups, entry) =>
@@ -499,6 +507,10 @@ final class Connection private (
         registered.clear()
       }
 
+  /** Delivers signals in order for this subscription. A full queue drops new
+    * arrivals. Closing discards queued signals and lets an in-flight callback
+    * finish.
+    */
   def subscribe[A](
       address: ObjectAddress,
       interface: String,
@@ -588,6 +600,9 @@ final class Connection private (
           DBusError.Lifecycle(s"Property ${property.name} is declared constant")
         )
 
+  /** Observes change notifications for a property. An invalidation tells the
+    * caller to fetch the value again if needed.
+    */
   def observeProperty[A: Codec](
       address: ObjectAddress,
       interface: String,
@@ -715,6 +730,9 @@ final class Connection private (
       Arguments.one[Map[String, Variant]]
     )
 
+  /** Calls a method with runtime-typed arguments. Each `Variant` contributes
+    * its contained wire type as one argument.
+    */
   def callDynamic(
       address: ObjectAddress,
       interface: String,

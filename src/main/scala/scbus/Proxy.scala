@@ -127,6 +127,9 @@ object ProxyBuilder:
     new ProxyBuilder(connection, address, definition, operations, callbacks)
 
 extension (connection: Connection)
+  /** Builds a typed client view from the contract. Subscriptions configured
+    * through its builder are released when the resulting proxy closes.
+    */
   transparent inline def buildProxy[A <: DBusObject](
       address: ObjectAddress
   ): Any =

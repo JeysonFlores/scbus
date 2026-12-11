@@ -10,7 +10,10 @@ typedef struct {
     gboolean stopped;
 } ScBus;
 
-// Prevent a new poll from taking the context while a caller wakes the current one.
+/*
+ * Keep new polls out until the current iteration has woken and yielded the
+ * context. Callers release context_lock after using the context.
+ */
 static void lock_context(ScBus *bus) {
     g_mutex_lock(&bus->poll_entry);
     g_main_context_wakeup(bus->context);
@@ -116,6 +119,7 @@ static void method_called(GDBusConnection *connection, const char *sender,
     event->interface = g_strdup(interface);
     event->member = g_strdup(method);
     event->body = g_variant_ref(body);
+    /* The invocation belongs to the event until a reply consumes it. */
     event->invocation = invocation;
     g_queue_push_tail(&bus->events, event);
 }
@@ -129,6 +133,7 @@ guint scbus_register(ScBus *bus, const char *path, const char *xml, char **messa
         report(error, message, NULL);
         return 0;
     }
+    /* GDBus captures the thread-default context for the registered callback. */
     lock_context(bus);
     g_main_context_push_thread_default(bus->context);
     guint id = g_dbus_connection_register_object(bus->bus, path, node->interfaces[0],
@@ -172,6 +177,7 @@ void scbus_unsubscribe(ScBus *bus, guint id) {
     g_dbus_connection_signal_unsubscribe(bus->bus, id);
 }
 
+/* An explicit wakeup can return NULL even while the bus is open. */
 ScEvent *scbus_poll(ScBus *bus) {
     g_mutex_lock(&bus->poll_entry);
     g_mutex_lock(&bus->context_lock);

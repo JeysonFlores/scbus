@@ -144,6 +144,10 @@ trait DBusObject:
   protected final def emit[A](name: String, payload: A): Unit =
     binding.emit(name, payload)
 
+  /** Declares a signal on a concrete final field. By default the field name
+    * becomes the wire name. `args` provides names for introspection in tuple
+    * order.
+    */
   protected final transparent inline def DBusSignal[Args <: Tuple](
       args: Array[String] = Array.empty[String],
       inline name: Option[String] = None
@@ -165,6 +169,9 @@ trait DBusObject:
       (property, payload) => binding.emitProperty(property, payload)
     )
 
+  /** Publishes a property change according to the property's change policy.
+    * Call after updating the service state.
+    */
   protected final def propertyChanged(interface: String, name: String): Unit =
     binding.propertyChanged(interface, name)
 
@@ -342,5 +349,8 @@ final class InterfaceDef[A <: DBusObject](
 object InterfaceDef:
   inline given derivedBinding[A <: DBusObject]: InterfaceDef[A] = derived[A]()
 
+  /** Validates the annotated contract at compile time and builds its dispatch
+    * and introspection metadata.
+    */
   inline def derived[A <: DBusObject](): InterfaceDef[A] =
     ${ ContractDerivation.derive[A] }

@@ -131,6 +131,9 @@ private[scbus] object NativeValue:
       Native.g_variant_new_tuple(children, values.size.toUSize)
     )
 
+  /** Keeps the child references alive for `use` and releases them before
+    * returning.
+    */
   def children[A](value: Handle)(use: Vector[Handle] => A): A =
     val values = Vector.tabulate(Native.g_variant_n_children(value).toInt) {
       index =>
