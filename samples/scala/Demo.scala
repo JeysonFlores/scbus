@@ -3,10 +3,19 @@ package scbus.example
 import scbus.*
 import scala.concurrent.Promise
 
+enum DemoOutputMode:
+  case NormalOutput, QuietOutput
+
 @DBusInterface("org.example.Demo")
 trait Demo extends DBusObject:
   @DBusProperty(access = ReadOnly, emitsChanged = ChangePolicy.Silent)
   def Counter: Int
+
+  @DBusProperty(access = ReadWrite, emitsChanged = ChangePolicy.Silent)
+  def OutputMode: DemoOutputMode
+
+  @DBusProperty(access = ReadWrite, emitsChanged = ChangePolicy.Silent)
+  def OutputMode_=(mode: DemoOutputMode): Unit
 
   @DBusMethod
   def Ping(msg: String): Int
@@ -26,8 +35,17 @@ trait Demo extends DBusObject:
 
 final class DemoServer extends Demo:
   private var counter = 0
+  @volatile private var outputMode = DemoOutputMode.NormalOutput
 
   def Counter: Int = synchronized { counter }
+
+  def OutputMode: DemoOutputMode = outputMode
+
+  def OutputMode_=(mode: DemoOutputMode): Unit =
+    outputMode = mode
+
+  private def log(message: => String): Unit =
+    if outputMode == DemoOutputMode.NormalOutput then println(message)
 
   private def nextCount(): Int = synchronized {
     val previous = counter
@@ -37,15 +55,15 @@ final class DemoServer extends Demo:
   }
 
   def Ping(msg: String): Int =
-    println(msg)
+    log(msg)
     nextCount()
 
   def PingWithSender(msg: String, sender: UniqueName): Int =
-    println(s"$msg, from: ${sender.value}")
+    log(s"$msg, from: ${sender.value}")
     nextCount()
 
   def PingWithSignal(msg: String): Int =
-    println(msg)
+    log(msg)
     val count = nextCount()
     Pong.emit(count, msg)
     count

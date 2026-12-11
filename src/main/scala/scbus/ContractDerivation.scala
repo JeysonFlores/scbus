@@ -108,6 +108,58 @@ private object ContractDerivation:
     val values = Expr.ofSeq(actual)
     '{ $property.emitTuple(Tuple.fromArray($values.toArray).asInstanceOf[Args]) }
 
+  private def propertyCodec[A: Type](using quotes: Quotes): Expr[Codec[A]] =
+    import quotes.reflect.*
+    val tpe = TypeRepr.of[A].dealias
+    val symbol = tpe.typeSymbol
+    if !symbol.flags.is(Flags.Enum) then
+      Expr.summon[Codec[A]].getOrElse(report.errorAndAbort(s"No D-Bus codec for ${tpe.show}"))
+    else
+      val cases = symbol.children
+      if symbol.primaryConstructor.paramSymss.exists(_.nonEmpty) || cases.isEmpty || cases.exists(!_.isTerm) then
+        report.errorAndAbort(s"D-Bus enum property ${tpe.show} requires a basic enum with parameterless singleton cases")
+
+      val names = cases.map { value =>
+        value.name
+          .replaceAll("([A-Z]+)([A-Z][a-z])", "$1_$2")
+          .replaceAll("([a-z0-9])([A-Z])", "$1_$2")
+          .toLowerCase(java.util.Locale.ROOT)
+      }
+      if names.exists(name => !name.matches("[a-z0-9]+(_[a-z0-9]+)*")) then
+        report.errorAndAbort(s"D-Bus enum property ${tpe.show} has a case name that cannot be converted to snake_case")
+      if names.distinct.size != names.size then
+        report.errorAndAbort(s"D-Bus enum property ${tpe.show} has duplicate snake_case case names")
+
+      val enumName = Expr(symbol.name)
+      val encode = Lambda(Symbol.spliceOwner,
+        MethodType(List("ordinal"))(_ => List(TypeRepr.of[Int]), _ => TypeRepr.of[String]),
+        (_, inputs) =>
+          val ordinal = inputs.head.asExprOf[Int]
+          val entries = names.zipWithIndex.map { (name, index) =>
+            CaseDef(Literal(IntConstant(index)), None, Literal(StringConstant(name)))
+          }
+          val invalid = '{
+            throw DBusException(DBusError.Encoding("Unknown " + $enumName + " ordinal " + $ordinal))
+          }.asTerm
+          Match(ordinal.asTerm, entries :+ CaseDef(Wildcard(), None, invalid))
+      ).asExprOf[Int => String]
+
+      val decode = Lambda(Symbol.spliceOwner,
+        MethodType(List("name"))(_ => List(TypeRepr.of[String]), _ => tpe),
+        (_, inputs) =>
+          val name = inputs.head.asExprOf[String]
+          val entries = cases.zip(names).map { (value, wire) =>
+            val singleton = Select.unique(Ref(symbol.companionModule), value.name)
+            CaseDef(Literal(StringConstant(wire)), None, singleton)
+          }
+          val invalid = '{
+            throw DBusException(DBusError.Decoding("Unknown " + $enumName + " value '" + $name + "'"))
+          }.asTerm
+          Match(name.asTerm, entries :+ CaseDef(Wildcard(), None, invalid))
+      ).asExprOf[String => A]
+
+      '{ Codec.enumProperty[A]($encode, $decode) }
+
   def derive[A <: DBusObject: Type](using quotes: Quotes): Expr[InterfaceDef[A]] =
     import quotes.reflect.*
 
@@ -239,9 +291,7 @@ private object ContractDerivation:
         report.errorAndAbort(s"Property accessors disagree on the type of $wire")
       value.asType match
         case '[v] =>
-          val codec = Expr.summon[Codec[v]].getOrElse {
-            report.errorAndAbort(s"No D-Bus codec for ${value.show}")
-          }
+          val codec = propertyCodec[v]
           val name = Expr(wire)
           val read = get.map(member => invoke[v](member, Nil, signature(member)._3))
           val write = set.map(member => invoke[Unit](member, signature(member)._1, true))

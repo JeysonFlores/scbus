@@ -76,10 +76,22 @@ rg -q 'interface org.example.Demo' "$directory/introspection"
 rg -q 'PingWithSender\(in  s msg,' "$directory/introspection"
 rg -q 'Pong\(i count,' "$directory/introspection"
 rg -q 'readonly i Counter' "$directory/introspection"
+rg -q 'readwrite s OutputMode' "$directory/introspection"
 rg -qx '\(<0>,\)' <<<"$(gcall org.freedesktop.DBus.Properties.Get "$destination" Counter)"
 
 check_scala_client --counter
 rg -qx 'Counter: 3' "$directory/client.log"
+rg -qx 'Output mode: NormalOutput' "$directory/client.log"
+rg -Fxq "(<'normal_output'>,)" <<<"$(gcall org.freedesktop.DBus.Properties.Get "$destination" OutputMode)"
+gcall org.freedesktop.DBus.Properties.Set "$destination" OutputMode "<'quiet_output'>" >/dev/null
+rg -Fxq "(<'quiet_output'>,)" <<<"$(gcall org.freedesktop.DBus.Properties.Get "$destination" OutputMode)"
+if gcall org.freedesktop.DBus.Properties.Set "$destination" OutputMode "<'unknown_output'>" >"$directory/error" 2>&1; then
+  echo "Unknown enum value was accepted" >&2
+  exit 1
+fi
+rg -q 'org.freedesktop.DBus.Error.InvalidArgs' "$directory/error"
+rg -Fxq "(<'quiet_output'>,)" <<<"$(gcall org.freedesktop.DBus.Properties.Get "$destination" OutputMode)"
+gcall org.freedesktop.DBus.Properties.Set "$destination" OutputMode "<'normal_output'>" >/dev/null
 rg -qx '\(<3>,\)' <<<"$(gcall org.freedesktop.DBus.Properties.Get "$destination" Counter)"
 rg -q "'Counter': <3>" <<<"$(gcall org.freedesktop.DBus.Properties.GetAll "$destination")"
 rg -q 'Scala ping with sender, from: :[0-9]+\.[0-9]+' "$directory/server.log"

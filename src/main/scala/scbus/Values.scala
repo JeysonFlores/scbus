@@ -75,6 +75,13 @@ object Codec:
     }
     def decode(value: Handle): String = NativeValue.text(Native.g_variant_get_string(value, null))
 
+  private[scbus] def enumProperty[A](nameOf: Int => String, parse: String => A): Codec[A] =
+    new Codec[A]:
+      private val strings = summon[Codec[String]]
+      val signature = "s"
+      def encode(value: A): Handle = strings.encode(nameOf(value.asInstanceOf[scala.reflect.Enum].ordinal))
+      def decode(value: Handle): A = parse(strings.decode(value))
+
   given Codec[Boolean] = scalar[Boolean]("b")(_.toString)(_.toBoolean)
   given Codec[Short] = scalar[Short]("n")(_.toString)(_.toShort)
   given Codec[Int] = scalar[Int]("i")(_.toString)(_.toInt)

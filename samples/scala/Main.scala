@@ -37,7 +37,9 @@ object Main extends ZIOAppDefault:
                 demo.Ping("Scala ping toward the next multiple of ten")
               }
             println(s"PingWithSignal returned ${demo.PingWithSignal(message)}")
-            if args.contains("--counter") then println(s"Counter: ${demo.Counter}")
+            if args.contains("--counter") then
+              println(s"Counter: ${demo.Counter}")
+              println(s"Output mode: ${demo.OutputMode}")
           } *> ZIO.fromFuture(_ => pong.future)
             .timeoutFail(new IllegalStateException("No Pong signal received"))(Duration.fromSeconds(5))
             .flatMap { (count, msg) => ZIO.succeed(println(s"Pong $count: $msg")) }
