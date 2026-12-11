@@ -4,7 +4,7 @@ import scala.collection.mutable
 import scala.scalanative.unsafe.*
 import scala.scalanative.unsigned.*
 import scala.util.control.NonFatal
-import zio.{Duration, Runtime, Scope, Unsafe, ZEnvironment, ZIO, ZIOAppDefault}
+import zio.{Runtime, Scope, Unsafe, ZEnvironment, ZIO, ZIOAppDefault}
 
 trait Registration extends AutoCloseable
 
@@ -131,15 +131,27 @@ final class Connection private (handle: Handle, runtime: Runtime[Any], scope: Sc
     finally Native.scbus_unref(handle)
 
   private def startPolling(): Unit =
-    val poll = ZIO.attempt(pollOnce()).catchAll { error =>
+    val poll = ZIO.attemptBlockingCancelable(pollOnce())(ZIO.succeed {
+      gate.synchronized {
+        if open then Native.scbus_wake(handle)
+      }
+    }).catchAll { error =>
       ZIO.succeed(System.err.println(s"scbus: dispatch failed: $error"))
     }
-    fork((poll *> ZIO.sleep(Duration.fromMillis(2))).forever)
+    fork((poll *> ZIO.succeed(gate.synchronized(open))).repeatUntil(isOpen => !isOpen).unit)
 
   private def pollOnce(): Unit =
-    val event = gate.synchronized {
-      if open then Native.scbus_poll(handle) else null
+    val polling = gate.synchronized {
+      if open then
+        Native.scbus_ref(handle)
+        true
+      else false
     }
+    val event =
+      if polling then
+        try Native.scbus_poll(handle)
+        finally Native.scbus_unref(handle)
+      else null
     if event != null then
       val subscription = Native.scbus_event_subscription(event)
       if subscription != 0.toUInt then
@@ -210,15 +222,21 @@ final class Connection private (handle: Handle, runtime: Runtime[Any], scope: Sc
           }
           Arguments.empty.encode(())
         case "GetAll" =>
-          val items = entry.definition.properties.flatMap { field =>
-            field.get.map { getter =>
-              release(field.codec.encode(getter(entry.service))) { encoded =>
-                val value = take(Native.g_variant_print(encoded, 1))
-                s"'${field.name}': <$value>"
+          val builder = Native.scbus_dict_new()
+          try
+            entry.definition.properties.foreach { field =>
+              field.get.foreach { getter =>
+                release(field.codec.encode(getter(entry.service))) { encoded =>
+                  Zone {
+                    Native.scbus_dict_add(builder, cstring(field.name), encoded)
+                  }
+                }
               }
             }
-          }
-          parse("(a{sv})", items.mkString("({", ", ", "},)"))
+            release(Native.g_variant_ref_sink(Native.g_variant_builder_end(builder))) { dictionary =>
+              tuple(Vector(dictionary))
+            }
+          finally Native.g_variant_builder_unref(builder)
         case _ =>
           throw DBusException(DBusError.Remote("org.freedesktop.DBus.Error.UnknownMethod", member))
     }

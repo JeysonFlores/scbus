@@ -17,6 +17,7 @@ private[scbus] object Native:
   def scbus_subscribe(bus: Handle, sender: CString, path: CString, interface: CString, member: CString): CUnsignedInt = extern
   def scbus_unsubscribe(bus: Handle, id: CUnsignedInt): Unit = extern
   def scbus_poll(bus: Handle): Handle = extern
+  def scbus_wake(bus: Handle): Unit = extern
   def scbus_event_free(event: Handle): Unit = extern
   def scbus_event_subscription(event: Handle): CUnsignedInt = extern
   def scbus_event_sender(event: Handle): CString = extern
@@ -31,6 +32,10 @@ private[scbus] object Native:
   def scbus_emit(bus: Handle, path: CString, interface: CString, member: CString,
       body: Handle, message: Ptr[CString]): CInt = extern
   def scbus_parse(signature: CString, value: CString, message: Ptr[CString]): Handle = extern
+  def scbus_dict_new(): Handle = extern
+  def scbus_dict_add(builder: Handle, key: CString, value: Handle): Unit = extern
+  def g_variant_builder_end(builder: Handle): Handle = extern
+  def g_variant_builder_unref(builder: Handle): Unit = extern
   def g_free(value: Handle): Unit = extern
   def g_variant_ref_sink(value: Handle): Handle = extern
   def g_variant_unref(value: Handle): Unit = extern
@@ -39,6 +44,24 @@ private[scbus] object Native:
   def g_variant_print(value: Handle, typeAnnotate: CInt): CString = extern
   def g_variant_n_children(value: Handle): CSize = extern
   def g_variant_get_child_value(value: Handle, index: CSize): Handle = extern
+  def g_variant_new_boolean(value: CInt): Handle = extern
+  def g_variant_get_boolean(value: Handle): CInt = extern
+  def g_variant_new_int16(value: CShort): Handle = extern
+  def g_variant_get_int16(value: Handle): CShort = extern
+  def g_variant_new_int32(value: CInt): Handle = extern
+  def g_variant_get_int32(value: Handle): CInt = extern
+  def g_variant_new_int64(value: CLongLong): Handle = extern
+  def g_variant_get_int64(value: Handle): CLongLong = extern
+  def g_variant_new_double(value: CDouble): Handle = extern
+  def g_variant_get_double(value: Handle): CDouble = extern
+  def g_variant_new_byte(value: CUnsignedChar): Handle = extern
+  def g_variant_get_byte(value: Handle): CUnsignedChar = extern
+  def g_variant_new_uint16(value: CUnsignedShort): Handle = extern
+  def g_variant_get_uint16(value: Handle): CUnsignedShort = extern
+  def g_variant_new_uint32(value: CUnsignedInt): Handle = extern
+  def g_variant_get_uint32(value: Handle): CUnsignedInt = extern
+  def g_variant_new_uint64(value: CUnsignedLongLong): Handle = extern
+  def g_variant_get_uint64(value: Handle): CUnsignedLongLong = extern
   def g_variant_new_string(value: CString): Handle = extern
   def g_variant_new_variant(value: Handle): Handle = extern
   def g_variant_new_tuple(values: Ptr[Handle], length: CSize): Handle = extern
@@ -67,8 +90,6 @@ private[scbus] object NativeValue:
     if parsed == null then throw DBusException(DBusError.Encoding(take(!problem)))
     Native.g_variant_ref_sink(parsed)
   }
-
-  def printed(value: Handle): String = take(Native.g_variant_print(value, 0))
 
   def tuple(values: Vector[Handle]): Handle =
     val children = if values.isEmpty then null else stackalloc[Handle](values.size)

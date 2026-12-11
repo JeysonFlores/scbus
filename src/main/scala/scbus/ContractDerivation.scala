@@ -433,34 +433,30 @@ private object ContractDerivation:
     }
 
     def builder(definition: Expr[InterfaceDef[A]]): Expr[Any] =
-      val operations = methods.flatMap { (name, wire, _, _) =>
-        val method = '{ $definition.methods.find(_.name == ${Expr(wire)}).get }
-        List(
-          Expr(name) -> '{ (proxy: RemoteProxy, args: Seq[Any]) => proxy.call($method, args) },
-          Expr(s"${name}Async") -> '{ (proxy: RemoteProxy, args: Seq[Any]) =>
-            proxy.async(proxy.call($method, args.dropRight(1)), args.last)
-          }
-        )
-      } ++ properties.flatMap { (name, wire, parameters, _) =>
-        val property = '{ $definition.properties.find(_.name == ${Expr(wire)}).get }
+      val operations = methods.map { (name, wire, _, _) =>
+        '{
+          val method = $definition.methods.find(_.name == ${Expr(wire)}).get
+          val sync: Operation = (proxy, args) => proxy.call(method, args)
+          val async: Operation = (proxy, args) => proxy.async(proxy.call(method, args.dropRight(1)), args.last)
+          List(${Expr(name)} -> sync, ${Expr(s"${name}Async")} -> async)
+        }
+      } ++ properties.map { (name, wire, parameters, _) =>
         if parameters.isEmpty then
-          List(
-            Expr(name) -> '{ (proxy: RemoteProxy, _: Seq[Any]) => proxy.get($property) },
-            Expr(s"Get${wire}Async") -> '{ (proxy: RemoteProxy, args: Seq[Any]) =>
-              proxy.async(proxy.get($property), args.head)
-            }
-          )
+          '{
+            val property = $definition.properties.find(_.name == ${Expr(wire)}).get
+            val sync: Operation = (proxy, _) => proxy.get(property)
+            val async: Operation = (proxy, args) => proxy.async(proxy.get(property), args.head)
+            List(${Expr(name)} -> sync, ${Expr(s"Get${wire}Async")} -> async)
+          }
         else
-          List(
-            Expr(name) -> '{ (proxy: RemoteProxy, args: Seq[Any]) => proxy.set($property, args.head) },
-            Expr(s"Set${wire}Async") -> '{ (proxy: RemoteProxy, args: Seq[Any]) =>
-              proxy.async(proxy.set($property, args.head), args.last)
-            }
-          )
+          '{
+            val property = $definition.properties.find(_.name == ${Expr(wire)}).get
+            val sync: Operation = (proxy, args) => proxy.set(property, args.head)
+            val async: Operation = (proxy, args) => proxy.async(proxy.set(property, args.head), args.last)
+            List(${Expr(name)} -> sync, ${Expr(s"Set${wire}Async")} -> async)
+          }
       }
-      val operationEntries = Expr.ofSeq(operations.map { (name, operation) =>
-        '{ ($name, $operation: Operation) }
-      })
+      val operationEntries = Expr.ofSeq(operations)
       val callbackEntries = Expr.ofSeq(signals.map { (name, wire, _, callback) =>
         val nameExpr = Expr(name)
         val wireExpr = Expr(wire)
@@ -469,6 +465,6 @@ private object ContractDerivation:
       (clientType.asType, listenerType.asType) match
         case ('[client], '[listeners]) =>
           '{ ProxyBuilder.derived[client & RemoteProxy, listeners & SignalListeners](
-            $connection, $address, $definition, $operationEntries.toMap, $callbackEntries.toMap) }
+            $connection, $address, $definition, $operationEntries.iterator.flatten.toMap, $callbackEntries.toMap) }
 
     '{ val definition = ${derive[A]}; ${builder('definition)} }

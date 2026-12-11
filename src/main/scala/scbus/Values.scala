@@ -1,6 +1,7 @@
 package scbus
 
 import scala.scalanative.unsafe.*
+import scala.scalanative.unsigned.*
 
 final case class ObjectPath private (value: String)
 object ObjectPath:
@@ -62,11 +63,11 @@ trait Codec[A]:
         throw DBusException(DBusError.Decoding(error.toString))
 
 object Codec:
-  private def scalar[A](code: String)(print: A => String)(parse: String => A): Codec[A] =
+  private def scalar[A](code: String)(construct: A => Handle)(get: Handle => A): Codec[A] =
     new Codec[A]:
       val signature = code
-      def encode(value: A): Handle = NativeValue.parse(code, print(value))
-      def decode(value: Handle): A = parse(NativeValue.printed(value))
+      def encode(value: A): Handle = Native.g_variant_ref_sink(construct(value))
+      def decode(value: Handle): A = get(value)
 
   given Codec[String] with
     val signature = "s"
@@ -82,21 +83,13 @@ object Codec:
       def encode(value: A): Handle = strings.encode(nameOf(value.asInstanceOf[scala.reflect.Enum].ordinal))
       def decode(value: Handle): A = parse(strings.decode(value))
 
-  given Codec[Boolean] = scalar[Boolean]("b")(_.toString)(_.toBoolean)
-  given Codec[Short] = scalar[Short]("n")(_.toString)(_.toShort)
-  given Codec[Int] = scalar[Int]("i")(_.toString)(_.toInt)
-  given Codec[Long] = scalar[Long]("x")(_.toString)(_.toLong)
-  given Codec[Double] = scalar("d")((value: Double) =>
-    if value.isPosInfinity then "inf"
-    else if value.isNegInfinity then "-inf"
-    else if value.isNaN then "nan"
-    else value.toString
-  ) {
-    case "inf" => Double.PositiveInfinity
-    case "-inf" => Double.NegativeInfinity
-    case "nan" => Double.NaN
-    case value => value.toDouble
-  }
+  given Codec[Boolean] = scalar[Boolean]("b")(
+    value => Native.g_variant_new_boolean(if value then 1 else 0)
+  )(value => Native.g_variant_get_boolean(value) != 0)
+  given Codec[Short] = scalar[Short]("n")(Native.g_variant_new_int16)(Native.g_variant_get_int16)
+  given Codec[Int] = scalar[Int]("i")(Native.g_variant_new_int32)(Native.g_variant_get_int32)
+  given Codec[Long] = scalar[Long]("x")(Native.g_variant_new_int64)(Native.g_variant_get_int64)
+  given Codec[Double] = scalar[Double]("d")(Native.g_variant_new_double)(Native.g_variant_get_double)
 
   given Codec[ObjectPath] with
     val signature = "o"
@@ -184,8 +177,9 @@ final case class UInt32(value: Long):
 object UInt32:
   given Codec[UInt32] with
     val signature = "u"
-    def encode(value: UInt32): Handle = NativeValue.parse(signature, value.value.toString)
-    def decode(value: Handle): UInt32 = UInt32(NativeValue.printed(value).toLong)
+    def encode(value: UInt32): Handle =
+      Native.g_variant_ref_sink(Native.g_variant_new_uint32(value.value.toUInt))
+    def decode(value: Handle): UInt32 = UInt32(Native.g_variant_get_uint32(value).toLong)
 
 final case class UInt8(value: Int):
   require(value >= 0 && value <= 255, s"Out of range: $value")
@@ -193,8 +187,9 @@ final case class UInt8(value: Int):
 object UInt8:
   given Codec[UInt8] with
     val signature = "y"
-    def encode(value: UInt8): Handle = NativeValue.parse(signature, value.value.toString)
-    def decode(value: Handle): UInt8 = UInt8(Integer.decode(NativeValue.printed(value)).intValue())
+    def encode(value: UInt8): Handle =
+      Native.g_variant_ref_sink(Native.g_variant_new_byte(value.value.toUByte))
+    def decode(value: Handle): UInt8 = UInt8(Native.g_variant_get_byte(value).toInt)
 
 final case class UInt16(value: Int):
   require(value >= 0 && value <= 65535, s"Out of range: $value")
@@ -202,8 +197,9 @@ final case class UInt16(value: Int):
 object UInt16:
   given Codec[UInt16] with
     val signature = "q"
-    def encode(value: UInt16): Handle = NativeValue.parse(signature, value.value.toString)
-    def decode(value: Handle): UInt16 = UInt16(NativeValue.printed(value).toInt)
+    def encode(value: UInt16): Handle =
+      Native.g_variant_ref_sink(Native.g_variant_new_uint16(value.value.toUShort))
+    def decode(value: Handle): UInt16 = UInt16(Native.g_variant_get_uint16(value).toInt)
 
 final case class UInt64(value: BigInt):
   require(value >= 0 && value.bitLength <= 64, s"Out of range: $value")
@@ -211,8 +207,11 @@ final case class UInt64(value: BigInt):
 object UInt64:
   given Codec[UInt64] with
     val signature = "t"
-    def encode(value: UInt64): Handle = NativeValue.parse(signature, value.value.toString)
-    def decode(value: Handle): UInt64 = UInt64(BigInt(NativeValue.printed(value)))
+    def encode(value: UInt64): Handle =
+      Native.g_variant_ref_sink(Native.g_variant_new_uint64(value.value.toLong.toULong))
+    def decode(value: Handle): UInt64 =
+      val bits = Native.g_variant_get_uint64(value).toLong
+      UInt64(if bits >= 0 then BigInt(bits) else BigInt(bits & Long.MaxValue).setBit(63))
 
 final case class Signature private (value: String)
 

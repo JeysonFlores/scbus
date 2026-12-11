@@ -5,7 +5,18 @@ typedef struct {
     GMainContext *context;
     GDBusConnection *bus;
     GQueue events;
+    GMutex poll_entry;
+    GMutex context_lock;
+    gboolean stopped;
 } ScBus;
+
+// Prevent a new poll from taking the context while a caller wakes the current one.
+static void lock_context(ScBus *bus) {
+    g_mutex_lock(&bus->poll_entry);
+    g_main_context_wakeup(bus->context);
+    g_mutex_lock(&bus->context_lock);
+    g_mutex_unlock(&bus->poll_entry);
+}
 
 typedef struct {
     guint subscription;
@@ -61,6 +72,8 @@ ScBus *scbus_open(int system, char **message) {
     g_atomic_ref_count_init(&bus->refs);
     bus->context = g_main_context_new();
     bus->bus = connection;
+    g_mutex_init(&bus->poll_entry);
+    g_mutex_init(&bus->context_lock);
     return bus;
 }
 
@@ -76,10 +89,19 @@ void scbus_unref(ScBus *bus) {
         scbus_event_free(g_queue_pop_head(&bus->events));
     g_object_unref(bus->bus);
     g_main_context_unref(bus->context);
+    g_mutex_clear(&bus->context_lock);
+    g_mutex_clear(&bus->poll_entry);
     g_free(bus);
 }
 
+void scbus_wake(ScBus *bus) {
+    g_main_context_wakeup(bus->context);
+}
+
 void scbus_close(ScBus *bus) {
+    lock_context(bus);
+    bus->stopped = TRUE;
+    g_mutex_unlock(&bus->context_lock);
     g_dbus_connection_close_sync(bus->bus, NULL, NULL);
     scbus_unref(bus);
 }
@@ -107,10 +129,12 @@ guint scbus_register(ScBus *bus, const char *path, const char *xml, char **messa
         report(error, message, NULL);
         return 0;
     }
+    lock_context(bus);
     g_main_context_push_thread_default(bus->context);
     guint id = g_dbus_connection_register_object(bus->bus, path, node->interfaces[0],
         &vtable, bus, NULL, &error);
     g_main_context_pop_thread_default(bus->context);
+    g_mutex_unlock(&bus->context_lock);
     g_dbus_node_info_unref(node);
     report(error, message, NULL);
     return id;
@@ -134,11 +158,13 @@ guint scbus_subscribe(ScBus *bus, const char *sender, const char *path,
         const char *interface, const char *member) {
     ScSubscription *subscription = g_new0(ScSubscription, 1);
     subscription->owner = bus;
+    lock_context(bus);
     g_main_context_push_thread_default(bus->context);
     subscription->id = g_dbus_connection_signal_subscribe(bus->bus, sender,
         interface, member, path, NULL, G_DBUS_SIGNAL_FLAGS_NONE,
         signal_received, subscription, g_free);
     g_main_context_pop_thread_default(bus->context);
+    g_mutex_unlock(&bus->context_lock);
     return subscription->id;
 }
 
@@ -147,9 +173,17 @@ void scbus_unsubscribe(ScBus *bus, guint id) {
 }
 
 ScEvent *scbus_poll(ScBus *bus) {
-    if (g_queue_is_empty(&bus->events))
-        g_main_context_iteration(bus->context, FALSE);
-    return g_queue_pop_head(&bus->events);
+    g_mutex_lock(&bus->poll_entry);
+    g_mutex_lock(&bus->context_lock);
+    g_mutex_unlock(&bus->poll_entry);
+    ScEvent *event = NULL;
+    if (!bus->stopped) {
+        if (g_queue_is_empty(&bus->events))
+            g_main_context_iteration(bus->context, TRUE);
+        event = g_queue_pop_head(&bus->events);
+    }
+    g_mutex_unlock(&bus->context_lock);
+    return event;
 }
 
 guint scbus_event_subscription(ScEvent *event) { return event->subscription; }
@@ -194,4 +228,12 @@ GVariant *scbus_parse(const char *signature, const char *value, char **message) 
     g_variant_type_free(type);
     report(error, message, NULL);
     return variant;
+}
+
+GVariantBuilder *scbus_dict_new(void) {
+    return g_variant_builder_new(G_VARIANT_TYPE_VARDICT);
+}
+
+void scbus_dict_add(GVariantBuilder *builder, const char *key, GVariant *value) {
+    g_variant_builder_add(builder, "{sv}", key, value);
 }
