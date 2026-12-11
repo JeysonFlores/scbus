@@ -1,13 +1,20 @@
-scalaVersion := "3.2.0"
+import scala.sys.process._
+
+scalaVersion := "3.3.6"
 
 name := "scbus"
 
 enablePlugins(ScalaNativePlugin)
 
-libraryDependencies += "dev.zio" %%% "zio" % "2.0.1"
+Compile / unmanagedSourceDirectories += baseDirectory.value / "samples" / "scala"
 
-// This is needed for the linking step
-libraryDependencies += "io.github.cquiroz" %%% "scala-java-time" % "2.4.0"
+libraryDependencies += "dev.zio" %%% "zio" % "2.1.21"
+libraryDependencies += "io.github.cquiroz" %%% "scala-java-time" % "2.6.0"
 
-// Prevent IDE issues with native compilation
-nativeConfig ~= { _.withMode(scalanative.build.Mode.debug) }
+nativeConfig ~= { config =>
+  val compileFlags = Process(Seq("pkg-config", "--cflags", "gio-2.0")).!!.trim
+  val linkFlags = Process(Seq("pkg-config", "--libs", "gio-2.0")).!!.trim
+  config
+    .withCompileOptions(config.compileOptions ++ compileFlags.split("\\s+"))
+    .withLinkingOptions(config.linkingOptions ++ linkFlags.split("\\s+"))
+}
