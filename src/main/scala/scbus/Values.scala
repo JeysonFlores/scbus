@@ -1,5 +1,6 @@
 package scbus
 
+import scala.deriving.Mirror
 import scala.scalanative.unsafe.*
 import scala.scalanative.unsigned.*
 
@@ -63,6 +64,20 @@ trait Codec[A]:
         throw DBusException(DBusError.Decoding(error.toString))
 
 object Codec:
+  inline def derived[A](using mirror: Mirror.ProductOf[A]): Codec[A] =
+    ${ContractDerivation.structCodec[A]('mirror)}
+
+  private[scbus] def struct[A](mirror: Mirror.ProductOf[A], codecs: Vector[Codec[Any]]): Codec[A] =
+    val arguments = new Arguments[A](
+      codecs,
+      value => value.asInstanceOf[Product].productIterator.toVector,
+      values => mirror.fromProduct(Tuple.fromArray(values.toArray))
+    )
+    new Codec[A]:
+      val signature = Signature.literal(s"(${arguments.signature})").value
+      def encode(value: A): Handle = arguments.encode(value)
+      def decode(value: Handle): A = arguments.decodeFields(value)
+
   private def scalar[A](code: String)(construct: A => Handle)(get: Handle => A): Codec[A] =
     new Codec[A]:
       val signature = code
@@ -154,6 +169,9 @@ final class Arguments[A] private[scbus] (
     val actual = NativeValue.text(Native.g_variant_get_type_string(body))
     if expected != actual then
       throw DBusException(DBusError.Decoding(s"Expected $expected, received $actual"))
+    decodeFields(body)
+
+  private[scbus] def decodeFields(body: Handle): A =
     NativeValue.children(body) { values =>
       pack(codecs.zip(values).map { (codec, value) => codec.read(value) })
     }

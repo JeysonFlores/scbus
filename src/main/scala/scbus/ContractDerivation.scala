@@ -1,9 +1,30 @@
 package scbus
 
+import scala.deriving.Mirror
 import scala.quoted.*
 import zio.Task
 
 private object ContractDerivation:
+  def structCodec[A: Type](mirror: Expr[Mirror.ProductOf[A]])(using Quotes): Expr[Codec[A]] =
+    import quotes.reflect.*
+    val product = TypeRepr.of[A]
+    if !product.typeSymbol.flags.is(Flags.Case) || product.typeSymbol.flags.is(Flags.Module) then
+      report.errorAndAbort("D-Bus struct codecs can only be derived for case classes")
+    val fields = product.typeSymbol.caseFields
+    if fields.isEmpty then report.errorAndAbort("A D-Bus struct needs at least one field")
+    if fields.size > 253 then report.errorAndAbort("A D-Bus struct signature cannot exceed 255 bytes")
+    val codecs = fields.map { field =>
+      val fieldType = product.memberType(field).dealias
+      fieldType.asType match
+        case '[t] =>
+          val codec = Expr.summon[Codec[t]].getOrElse {
+            report.errorAndAbort(s"No D-Bus codec for struct field '${field.name}' of type ${fieldType.show}")
+          }
+          '{ Codec.untyped($codec) }
+    }
+    val entries = Expr.ofSeq(codecs)
+    '{ Codec.struct($mirror, $entries.toVector) }
+
   private def tupleElements(using quotes: Quotes)(tpe: quotes.reflect.TypeRepr): List[quotes.reflect.TypeRepr] =
     import quotes.reflect.*
     tpe.dealias match
