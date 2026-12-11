@@ -9,7 +9,8 @@ final class RemoteProxy private[scbus] (
     address: ObjectAddress,
     interface: String,
     operations: Map[String, (RemoteProxy, Seq[Any]) => Any]
-) extends Registration, Selectable:
+) extends Registration,
+      Selectable:
   private val subscriptions = mutable.ArrayBuffer.empty[Registration]
   private var closed = false
 
@@ -21,19 +22,28 @@ final class RemoteProxy private[scbus] (
   }
 
   private[scbus] def requireOpen(): Unit = synchronized {
-    if closed then throw DBusException(DBusError.Lifecycle("The proxy is closed"))
+    if closed then
+      throw DBusException(DBusError.Lifecycle("The proxy is closed"))
   }
 
   def selectDynamic(name: String): Any = applyDynamic(name)()
 
   def applyDynamic(name: String)(arguments: Any*): Any =
-    operations.getOrElse(name, throw DBusException(DBusError.Lifecycle(s"Unknown proxy operation $name")))(
-      this, arguments)
+    operations.getOrElse(
+      name,
+      throw DBusException(DBusError.Lifecycle(s"Unknown proxy operation $name"))
+    )(this, arguments)
 
   private[scbus] def call(method: Method[?], arguments: Seq[Any]): Any =
     requireOpen()
-    connection.call(address, interface, method.name, method.input.asInstanceOf[Arguments[Vector[Any]]],
-      arguments.toVector, method.output.asInstanceOf[Arguments[Any]])
+    connection.call(
+      address,
+      interface,
+      method.name,
+      method.input.asInstanceOf[Arguments[Vector[Any]]],
+      arguments.toVector,
+      method.output.asInstanceOf[Arguments[Any]]
+    )
 
   private[scbus] def get(property: Property[?]): Any =
     requireOpen()
@@ -41,13 +51,21 @@ final class RemoteProxy private[scbus] (
 
   private[scbus] def set(property: Property[?], value: Any): Unit =
     requireOpen()
-    connection.set[Any](address, interface, property.name, value)(using property.codec)
+    connection.set[Any](address, interface, property.name, value)(using
+      property.codec
+    )
 
   private[scbus] def async(operation: => Any, callback: Any): Unit =
     connection.async(operation, callback.asInstanceOf[Reply[Any]])
 
   private[scbus] def listen(signal: Signal[?])(callback: Any => Unit): Unit =
-    add(connection.subscribe(address, interface, signal.asInstanceOf[Signal[Any]])(callback))
+    add(
+      connection.subscribe(
+        address,
+        interface,
+        signal.asInstanceOf[Signal[Any]]
+      )(callback)
+    )
 
   override def close(): Unit =
     val active = synchronized {
@@ -58,7 +76,8 @@ final class RemoteProxy private[scbus] (
     }
     active.reverseIterator.foreach(_.close())
 
-/** Library implementation of the statically derived signal registration view. */
+/** Library implementation of the statically derived signal registration view.
+  */
 final class SignalListeners private[scbus] (
     proxy: RemoteProxy,
     signals: Map[String, (Signal[?], (Any, Tuple) => Unit)]
@@ -74,7 +93,10 @@ final class SignalListeners private[scbus] (
       invoke(callback, args)
     }
 
-final class ProxyBuilder[Client <: RemoteProxy, Listeners <: SignalListeners] private[scbus] (
+final class ProxyBuilder[
+    Client <: RemoteProxy,
+    Listeners <: SignalListeners
+] private[scbus] (
     connection: Connection,
     address: ObjectAddress,
     definition: InterfaceDef[?],
@@ -82,7 +104,8 @@ final class ProxyBuilder[Client <: RemoteProxy, Listeners <: SignalListeners] pr
     callbacks: Map[String, (Signal[?], (Any, Tuple) => Unit)]
 ):
   def apply(configure: Listeners => Unit): Client =
-    val proxy = new RemoteProxy(connection, address, definition.name, operations)
+    val proxy =
+      new RemoteProxy(connection, address, definition.name, operations)
     try
       configure(new SignalListeners(proxy, callbacks).asInstanceOf[Listeners])
       proxy.asInstanceOf[Client]
@@ -104,5 +127,7 @@ object ProxyBuilder:
     new ProxyBuilder(connection, address, definition, operations, callbacks)
 
 extension (connection: Connection)
-  transparent inline def buildProxy[A <: DBusObject](address: ObjectAddress): Any =
-    ${ContractDerivation.proxy[A]('connection, 'address)}
+  transparent inline def buildProxy[A <: DBusObject](
+      address: ObjectAddress
+  ): Any =
+    ${ ContractDerivation.proxy[A]('connection, 'address) }

@@ -11,7 +11,10 @@ object ComplexTypesTestSuite:
       case class SensorReading(rawValue: Int)
       case class MeasurementBatch(readings: Vector[SensorReading]) derives Codec
       summon[Codec[MeasurementBatch]]
-    """) then error("A measurement batch without a sensor reading codec should fail to derive")
+    """) then
+      error(
+        "A measurement batch without a sensor reading codec should fail to derive"
+      )
 
   private inline def rejectsEmptyStruct(): Unit =
     inline if typeChecks("""
@@ -21,12 +24,18 @@ object ComplexTypesTestSuite:
     """) then error("An empty D-Bus struct should fail to derive")
 
   private def hasSignature(value: Variant, expected: String): Unit =
-    assert(value.signature.value == expected, s"Expected $expected, got ${value.signature.value}")
+    assert(
+      value.signature.value == expected,
+      s"Expected $expected, got ${value.signature.value}"
+    )
 
   private def assertSignature[A: Codec](signature: String, value: A): Unit =
     val encoded = Variant(value)
     hasSignature(encoded, signature)
-    assert(encoded.as[A] == value, s"Round trip failed for $signature with value $value")
+    assert(
+      encoded.as[A] == value,
+      s"Round trip failed for $signature with value $value"
+    )
 
   private def byteSignature(): Unit =
     assertSignature("y", UInt8(0))
@@ -88,9 +97,16 @@ object ComplexTypesTestSuite:
     assert(frequency.as[Variant].as[UInt32] == UInt32(48000))
 
   private def audioChannelConfigSignature(): Unit =
-    final case class AudioChannelConfig(muted: Boolean, label: String, gainMillibels: Int, sampleRateHz: UInt32)
-        derives Codec
-    assertSignature("(bsiu)", AudioChannelConfig(false, "Headphones", -1200, UInt32(48000)))
+    final case class AudioChannelConfig(
+        muted: Boolean,
+        label: String,
+        gainMillibels: Int,
+        sampleRateHz: UInt32
+    ) derives Codec
+    assertSignature(
+      "(bsiu)",
+      AudioChannelConfig(false, "Headphones", -1200, UInt32(48000))
+    )
 
   private def searchQuerySignature(): Unit =
     final case class SearchQuery(text: String) derives Codec
@@ -106,23 +122,39 @@ object ComplexTypesTestSuite:
 
   private def mediaMetadataSignature(): Unit =
     val track = ObjectPath.literal("/org/mpris/MediaPlayer2/Track42")
-    val metadata = Variant(Map(
-      "mpris:trackid" -> Variant(track),
-      "xesam:title" -> Variant("Night Train"),
-      "xesam:artist" -> Variant(Vector("Oscar Peterson Trio")),
-      "mpris:length" -> Variant(288000000L)
-    ))
+    val metadata = Variant(
+      Map(
+        "mpris:trackid" -> Variant(track),
+        "xesam:title" -> Variant("Night Train"),
+        "xesam:artist" -> Variant(Vector("Oscar Peterson Trio")),
+        "mpris:length" -> Variant(288000000L)
+      )
+    )
     hasSignature(metadata, "a{sv}")
     val decoded = metadata.as[Map[String, Variant]]
-    assert(decoded.keySet == Set("mpris:trackid", "xesam:title", "xesam:artist", "mpris:length"))
+    assert(
+      decoded.keySet == Set(
+        "mpris:trackid",
+        "xesam:title",
+        "xesam:artist",
+        "mpris:length"
+      )
+    )
     assert(decoded("mpris:trackid").as[ObjectPath] == track)
     assert(decoded("xesam:title").as[String] == "Night Train")
-    assert(decoded("xesam:artist").as[Vector[String]] == Vector("Oscar Peterson Trio"))
+    assert(
+      decoded("xesam:artist").as[Vector[String]] == Vector(
+        "Oscar Peterson Trio"
+      )
+    )
     assert(decoded("mpris:length").as[Long] == 288000000L)
 
   private def trailOverlaysSignature(): Unit =
     final case class GridPoint(x: Int, y: Int) derives Codec
-    val layers = Vector(Map("ridge" -> Vector(GridPoint(120, 30), GridPoint(125, 42))), Map.empty)
+    val layers = Vector(
+      Map("ridge" -> Vector(GridPoint(120, 30), GridPoint(125, 42))),
+      Map.empty
+    )
     assertSignature("aa{sa(ii)}", layers)
 
   private def trailCheckpointSignature(): Unit =
@@ -134,7 +166,10 @@ object ComplexTypesTestSuite:
         location: GridPoint
     ) derives Codec
     val checkpoint = TrailCheckpoint(
-      "North ridge", Map("approach" -> 320), Vector(UInt32(0), UInt32(180)), GridPoint(120, 30)
+      "North ridge",
+      Map("approach" -> 320),
+      Vector(UInt32(0), UInt32(180)),
+      GridPoint(120, 30)
     )
     assertSignature("(sa{si}au(ii))", checkpoint)
 
@@ -147,16 +182,29 @@ object ComplexTypesTestSuite:
         waypoints: Vector[GridPoint]
     ) derives Codec
     val survey = TrailSurvey(
-      "North ridge", Map("approach" -> 320), Vector(UInt32(0), UInt32(180)),
+      "North ridge",
+      Map("approach" -> 320),
+      Vector(UInt32(0), UInt32(180)),
       Vector(GridPoint(120, 30), GridPoint(125, 42))
     )
     assertSignature("(sa{si}aua(ii))", survey)
-    assertSignature("(sa{si}aua(ii))", TrailSurvey("Unsurveyed trail", Map.empty, Vector.empty, Vector.empty))
+    assertSignature(
+      "(sa{si}aua(ii))",
+      TrailSurvey("Unsurveyed trail", Map.empty, Vector.empty, Vector.empty)
+    )
 
   private def wirelessScanSignature(): Unit =
-    final case class WirelessScanResult(ssid: Vector[UInt8], signalPercent: UInt8, frequencyMHz: UInt32) derives Codec
+    final case class WirelessScanResult(
+        ssid: Vector[UInt8],
+        signalPercent: UInt8,
+        frequencyMHz: UInt32
+    ) derives Codec
     val networks = Vector(
-      WirelessScanResult(Vector(UInt8(76), UInt8(97), UInt8(98)), UInt8(82), UInt32(5180)),
+      WirelessScanResult(
+        Vector(UInt8(76), UInt8(97), UInt8(98)),
+        UInt8(82),
+        UInt32(5180)
+      ),
       WirelessScanResult(Vector.empty, UInt8(23), UInt32(2412))
     )
     assertSignature("a(ayyu)", networks)
@@ -173,7 +221,9 @@ object ComplexTypesTestSuite:
   private def managedObjectsSignature(): Unit =
     val battery = ObjectPath.literal("/org/bluez/hci0/dev_00_11_22_33_44_55")
     val interface = "org.bluez.Battery1"
-    val objects = Variant(Map(battery -> Map(interface -> Map("Percentage" -> Variant(UInt8(87))))))
+    val objects = Variant(
+      Map(battery -> Map(interface -> Map("Percentage" -> Variant(UInt8(87)))))
+    )
     hasSignature(objects, "a{oa{sa{sv}}}")
     val decoded = objects.as[Map[ObjectPath, Map[String, Map[String, Variant]]]]
     assert(decoded.keySet == Set(battery))
@@ -181,8 +231,14 @@ object ComplexTypesTestSuite:
     assert(decoded(battery)(interface)("Percentage").as[UInt8] == UInt8(87))
 
   private def playbackPlanSignature(): Unit =
-    final case class TimeWindow(startMicros: UInt64, endMicros: UInt64) derives Codec
-    final case class PlaybackPlan(track: ObjectPath, window: TimeWindow, gain: Double, repeat: Boolean) derives Codec
+    final case class TimeWindow(startMicros: UInt64, endMicros: UInt64)
+        derives Codec
+    final case class PlaybackPlan(
+        track: ObjectPath,
+        window: TimeWindow,
+        gain: Double,
+        repeat: Boolean
+    ) derives Codec
     val plan = PlaybackPlan(
       ObjectPath.literal("/org/example/Media/Track42"),
       TimeWindow(UInt64(BigInt(1000000)), UInt64(BigInt(23000000))),

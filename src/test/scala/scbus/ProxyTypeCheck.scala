@@ -25,7 +25,10 @@ object ProxyTypeCheck:
       }
       val count: Int = demo.Counter
       val previous: Int = demo.PingWithSender("hello")
-    """) then error("The annotated contract should produce a typed client and signal registration")
+    """) then
+      error(
+        "The annotated contract should produce a typed client and signal registration"
+      )
 
     inline if !typeChecks("""
       import scbus.*
@@ -34,7 +37,10 @@ object ProxyTypeCheck:
       val proxy = bus.buildProxy[MemberNames](address)()
       val value: Int = proxy.Ping()
       proxy.Count = proxy.Count + value
-    """) then error("Wire aliases and default names for property setter pairs should compile")
+    """) then
+      error(
+        "Wire aliases and default names for property setter pairs should compile"
+      )
 
     inline if typeChecks("""
       import scbus.*
@@ -43,6 +49,7 @@ object ProxyTypeCheck:
       bus.buildProxy[scbus.example.Demo](address) { on =>
         on.Pong((count: String, msg: Int) => ())
       }
-    """) then error("Signal callbacks with reversed types should fail to compile")
+    """) then
+      error("Signal callbacks with reversed types should fail to compile")
 
   verify()

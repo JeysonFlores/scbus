@@ -12,9 +12,20 @@ private[scbus] object Native:
   def scbus_unref(bus: Handle): Unit = extern
   def scbus_closed(bus: Handle): CInt = extern
   def scbus_close(bus: Handle): Unit = extern
-  def scbus_register(bus: Handle, path: CString, xml: CString, message: Ptr[CString]): CUnsignedInt = extern
+  def scbus_register(
+      bus: Handle,
+      path: CString,
+      xml: CString,
+      message: Ptr[CString]
+  ): CUnsignedInt = extern
   def scbus_unregister(bus: Handle, id: CUnsignedInt): Unit = extern
-  def scbus_subscribe(bus: Handle, sender: CString, path: CString, interface: CString, member: CString): CUnsignedInt = extern
+  def scbus_subscribe(
+      bus: Handle,
+      sender: CString,
+      path: CString,
+      interface: CString,
+      member: CString
+  ): CUnsignedInt = extern
   def scbus_unsubscribe(bus: Handle, id: CUnsignedInt): Unit = extern
   def scbus_poll(bus: Handle): Handle = extern
   def scbus_wake(bus: Handle): Unit = extern
@@ -27,13 +38,33 @@ private[scbus] object Native:
   def scbus_event_body(event: Handle): Handle = extern
   def scbus_reply(event: Handle, body: Handle): Unit = extern
   def scbus_error(event: Handle, name: CString, message: CString): Unit = extern
-  def scbus_call(bus: Handle, destination: CString, path: CString, interface: CString,
-      member: CString, body: Handle, timeout: CInt, message: Ptr[CString], name: Ptr[CString]): Handle = extern
-  def scbus_emit(bus: Handle, path: CString, interface: CString, member: CString,
-      body: Handle, message: Ptr[CString]): CInt = extern
-  def scbus_parse(signature: CString, value: CString, message: Ptr[CString]): Handle = extern
+  def scbus_call(
+      bus: Handle,
+      destination: CString,
+      path: CString,
+      interface: CString,
+      member: CString,
+      body: Handle,
+      timeout: CInt,
+      message: Ptr[CString],
+      name: Ptr[CString]
+  ): Handle = extern
+  def scbus_emit(
+      bus: Handle,
+      path: CString,
+      interface: CString,
+      member: CString,
+      body: Handle,
+      message: Ptr[CString]
+  ): CInt = extern
+  def scbus_parse(
+      signature: CString,
+      value: CString,
+      message: Ptr[CString]
+  ): Handle = extern
   def scbus_dict_new(): Handle = extern
-  def scbus_dict_add(builder: Handle, key: CString, value: Handle): Unit = extern
+  def scbus_dict_add(builder: Handle, key: CString, value: Handle): Unit =
+    extern
   def g_variant_builder_end(builder: Handle): Handle = extern
   def g_variant_builder_unref(builder: Handle): Unit = extern
   def g_free(value: Handle): Unit = extern
@@ -87,18 +118,23 @@ private[scbus] object NativeValue:
     val problem = stackalloc[CString]()
     !problem = null
     val parsed = Native.scbus_parse(cstring(signature), cstring(value), problem)
-    if parsed == null then throw DBusException(DBusError.Encoding(take(!problem)))
+    if parsed == null then
+      throw DBusException(DBusError.Encoding(take(!problem)))
     Native.g_variant_ref_sink(parsed)
   }
 
   def tuple(values: Vector[Handle]): Handle =
-    val children = if values.isEmpty then null else stackalloc[Handle](values.size)
+    val children =
+      if values.isEmpty then null else stackalloc[Handle](values.size)
     values.zipWithIndex.foreach { (value, index) => children(index) = value }
-    Native.g_variant_ref_sink(Native.g_variant_new_tuple(children, values.size.toUSize))
+    Native.g_variant_ref_sink(
+      Native.g_variant_new_tuple(children, values.size.toUSize)
+    )
 
   def children[A](value: Handle)(use: Vector[Handle] => A): A =
-    val values = Vector.tabulate(Native.g_variant_n_children(value).toInt) { index =>
-      Native.g_variant_get_child_value(value, index.toUSize)
+    val values = Vector.tabulate(Native.g_variant_n_children(value).toInt) {
+      index =>
+        Native.g_variant_get_child_value(value, index.toUSize)
     }
     try use(values)
     finally values.foreach(Native.g_variant_unref)

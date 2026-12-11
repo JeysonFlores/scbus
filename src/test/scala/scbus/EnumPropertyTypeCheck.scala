@@ -44,6 +44,7 @@ object EnumPropertyTypeCheck:
         @DBusProperty(access = ReadOnly)
         def Mode: DuplicateNames
       InterfaceDef.derived[Contract]()
-    """) then error("Enum cases with duplicate snake_case names should fail to derive")
+    """) then
+      error("Enum cases with duplicate snake_case names should fail to derive")
 
   verify()

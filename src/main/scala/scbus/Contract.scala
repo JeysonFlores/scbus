@@ -26,13 +26,19 @@ enum ChangePolicy(val wire: String):
 
 private[scbus] object Names:
   def member(value: String): String =
-    require(value.length <= 255 && value.matches("[A-Za-z_][A-Za-z0-9_]*"),
-      s"Invalid D-Bus member: $value")
+    require(
+      value.length <= 255 && value.matches("[A-Za-z_][A-Za-z0-9_]*"),
+      s"Invalid D-Bus member: $value"
+    )
     value
 
   def interface(value: String): String =
-    require(value.length <= 255 && value.matches("[A-Za-z_][A-Za-z0-9_]*(\\.[A-Za-z_][A-Za-z0-9_]*)+"),
-      s"Invalid D-Bus interface: $value")
+    require(
+      value.length <= 255 && value.matches(
+        "[A-Za-z_][A-Za-z0-9_]*(\\.[A-Za-z_][A-Za-z0-9_]*)+"
+      ),
+      s"Invalid D-Bus interface: $value"
+    )
     value
 
 final class Signal[A] private (
@@ -45,25 +51,44 @@ object Signal:
   def apply[A: Codec](name: String, argNames: List[String] = Nil): Signal[A] =
     of(name, Arguments.one[A], argNames)
 
-  def of[A](name: String, arguments: Arguments[A], argNames: List[String] = Nil): Signal[A] =
+  def of[A](
+      name: String,
+      arguments: Arguments[A],
+      argNames: List[String] = Nil
+  ): Signal[A] =
     Names.member(name)
-    require(argNames.isEmpty || argNames.size == arguments.codecs.size, s"Wrong argument names for $name")
+    require(
+      argNames.isEmpty || argNames.size == arguments.codecs.size,
+      s"Wrong argument names for $name"
+    )
     argNames.foreach(Names.member)
     new Signal(name, argNames, arguments)
 
-  def derived(name: String, codecs: Vector[Codec[Any]], argumentNames: List[String]): Signal[Any] =
+  def derived(
+      name: String,
+      codecs: Vector[Codec[Any]],
+      argumentNames: List[String]
+  ): Signal[Any] =
     val arguments = new Arguments[Any](
       codecs,
-      payload => codecs.size match
-        case 0 if payload == () => Vector.empty
-        case 1 => Vector(payload)
-        case arity => payload match
-          case tuple: Tuple if tuple.productArity == arity => tuple.productIterator.toVector
-          case _ => throw DBusException(DBusError.Encoding(s"$name requires $arity signal arguments")),
-      values => values.size match
-        case 0 => ()
-        case 1 => values.head
-        case _ => Tuple.fromArray(values.toArray)
+      payload => {
+        codecs.size match
+          case 0 if payload == () => Vector.empty
+          case 1                  => Vector(payload)
+          case arity =>
+            payload match
+              case tuple: Tuple if tuple.productArity == arity =>
+                tuple.productIterator.toVector
+              case _ =>
+                throw DBusException(
+                  DBusError.Encoding(s"$name requires $arity signal arguments")
+                )
+      },
+      values =>
+        values.size match
+          case 0 => ()
+          case 1 => values.head
+          case _ => Tuple.fromArray(values.toArray)
     )
     of(name, arguments, argumentNames)
 
@@ -77,7 +102,7 @@ final class SignalProperty[Args <: Tuple] private[scbus] (
   def emitTuple(args: Args): Unit = publish(this, args)
 
   inline def emit(inline arguments: Any*): Unit =
-    ${ContractDerivation.emit[Args]('{ this }, 'arguments)}
+    ${ ContractDerivation.emit[Args]('{ this }, 'arguments) }
 
 final class SignalBinding[A <: DBusObject](
     private[scbus] val declaration: Signal[?],
@@ -86,8 +111,11 @@ final class SignalBinding[A <: DBusObject](
   private[scbus] def describe(service: A): Signal[?] =
     val property = field(service)
     property.nameOverride.filter(_ != declaration.name).foreach { name =>
-      throw DBusException(DBusError.Encoding(
-        s"Use an inferred field type for the configured signal name $name"))
+      throw DBusException(
+        DBusError.Encoding(
+          s"Use an inferred field type for the configured signal name $name"
+        )
+      )
     }
     Signal.of(declaration.name, declaration.arguments, property.argumentNames)
 
@@ -103,7 +131,9 @@ trait DBusObject:
 
   private[scbus] final def attach(binding: ObjectBinding): Unit = synchronized {
     if objectBinding.nonEmpty then
-      throw DBusException(DBusError.Lifecycle("The service is already exported"))
+      throw DBusException(
+        DBusError.Lifecycle("The service is already exported")
+      )
     objectBinding = Some(binding)
   }
 
@@ -118,16 +148,30 @@ trait DBusObject:
       args: Array[String] = Array.empty[String],
       inline name: Option[String] = None
   ): SignalProperty[Args] =
-    ${ContractDerivation.makeSignal[Args]('name, '{ selected => newSignalProperty[Args](args, selected) })}
+    ${
+      ContractDerivation.makeSignal[Args](
+        'name,
+        '{ selected => newSignalProperty[Args](args, selected) }
+      )
+    }
 
-  private def newSignalProperty[Args <: Tuple](args: Array[String], name: Option[String]): SignalProperty[Args] =
-    new SignalProperty[Args](args.toList, name, (property, payload) => binding.emitProperty(property, payload))
+  private def newSignalProperty[Args <: Tuple](
+      args: Array[String],
+      name: Option[String]
+  ): SignalProperty[Args] =
+    new SignalProperty[Args](
+      args.toList,
+      name,
+      (property, payload) => binding.emitProperty(property, payload)
+    )
 
   protected final def propertyChanged(interface: String, name: String): Unit =
     binding.propertyChanged(interface, name)
 
   private def binding: ObjectBinding = synchronized {
-    objectBinding.getOrElse(throw DBusException(DBusError.Lifecycle("The service is not exported")))
+    objectBinding.getOrElse(
+      throw DBusException(DBusError.Lifecycle("The service is not exported"))
+    )
   }
 
 final class Method[A <: DBusObject] private[scbus] (
@@ -139,21 +183,49 @@ final class Method[A <: DBusObject] private[scbus] (
 )
 
 object Method:
-  def sync[A <: DBusObject, In, Out](name: String, input: Arguments[In],
-      output: Arguments[Out], argumentNames: List[String] = Nil)(run: (A, In) => Out): Method[A] =
-    async(name, input, output, argumentNames)((service, args) => ZIO.attempt(run(service, args)))
+  def sync[A <: DBusObject, In, Out](
+      name: String,
+      input: Arguments[In],
+      output: Arguments[Out],
+      argumentNames: List[String] = Nil
+  )(run: (A, In) => Out): Method[A] =
+    async(name, input, output, argumentNames)((service, args) =>
+      ZIO.attempt(run(service, args))
+    )
 
-  def async[A <: DBusObject, In, Out](name: String, input: Arguments[In],
-      output: Arguments[Out], argumentNames: List[String] = Nil)(run: (A, In) => Task[Out]): Method[A] =
-    withSender(name, input, output, argumentNames)((service, _, args) => run(service, args))
+  def async[A <: DBusObject, In, Out](
+      name: String,
+      input: Arguments[In],
+      output: Arguments[Out],
+      argumentNames: List[String] = Nil
+  )(run: (A, In) => Task[Out]): Method[A] =
+    withSender(name, input, output, argumentNames)((service, _, args) =>
+      run(service, args)
+    )
 
-  def withSender[A <: DBusObject, In, Out](name: String, input: Arguments[In],
-      output: Arguments[Out], argumentNames: List[String])(run: (A, UniqueName, In) => Task[Out]): Method[A] =
+  def withSender[A <: DBusObject, In, Out](
+      name: String,
+      input: Arguments[In],
+      output: Arguments[Out],
+      argumentNames: List[String]
+  )(run: (A, UniqueName, In) => Task[Out]): Method[A] =
     Names.member(name)
-    require(argumentNames.isEmpty || argumentNames.size == input.codecs.size, s"Wrong argument names for $name")
+    require(
+      argumentNames.isEmpty || argumentNames.size == input.codecs.size,
+      s"Wrong argument names for $name"
+    )
     argumentNames.foreach(Names.member)
-    new Method(name, input, output, argumentNames,
-      (service, sender, body) => ZIO.attempt(input.decode(body)).flatMap(run(service, sender, _)).map(output.encode))
+    new Method(
+      name,
+      input,
+      output,
+      argumentNames,
+      (service, sender, body) =>
+        ZIO
+          .attempt(input.decode(body))
+          .flatMap(run(service, sender, _))
+          .map(output.encode)
+    )
 
 final class Property[A <: DBusObject] private[scbus] (
     val name: String,
@@ -165,20 +237,45 @@ final class Property[A <: DBusObject] private[scbus] (
 )
 
 object Property:
-  def read[A <: DBusObject, V: Codec](name: String, change: ChangePolicy)(get: A => V): Property[A] =
+  def read[A <: DBusObject, V: Codec](name: String, change: ChangePolicy)(
+      get: A => V
+  ): Property[A] =
     Names.member(name)
-    new Property(name, ReadOnly, change, Codec.untyped(summon[Codec[V]]), Some(get), None)
+    new Property(
+      name,
+      ReadOnly,
+      change,
+      Codec.untyped(summon[Codec[V]]),
+      Some(get),
+      None
+    )
 
-  def write[A <: DBusObject, V: Codec](name: String, change: ChangePolicy)(set: (A, V) => Unit): Property[A] =
+  def write[A <: DBusObject, V: Codec](name: String, change: ChangePolicy)(
+      set: (A, V) => Unit
+  ): Property[A] =
     Names.member(name)
-    new Property(name, WriteOnly, change, Codec.untyped(summon[Codec[V]]),
-      None, Some((service, value) => set(service, value.asInstanceOf[V])))
+    new Property(
+      name,
+      WriteOnly,
+      change,
+      Codec.untyped(summon[Codec[V]]),
+      None,
+      Some((service, value) => set(service, value.asInstanceOf[V]))
+    )
 
-  def readWrite[A <: DBusObject, V: Codec](name: String, change: ChangePolicy)
-      (get: A => V, set: (A, V) => Unit): Property[A] =
+  def readWrite[A <: DBusObject, V: Codec](name: String, change: ChangePolicy)(
+      get: A => V,
+      set: (A, V) => Unit
+  ): Property[A] =
     Names.member(name)
-    new Property(name, ReadWrite, change, Codec.untyped(summon[Codec[V]]),
-      Some(get), Some((service, value) => set(service, value.asInstanceOf[V])))
+    new Property(
+      name,
+      ReadWrite,
+      change,
+      Codec.untyped(summon[Codec[V]]),
+      Some(get),
+      Some((service, value) => set(service, value.asInstanceOf[V]))
+    )
 
 final class InterfaceDef[A <: DBusObject](
     val name: String,
@@ -187,39 +284,63 @@ final class InterfaceDef[A <: DBusObject](
     declaredSignals: Vector[Signal[?]] = Vector.empty,
     private[scbus] val signalProperties: Vector[SignalBinding[A]] = Vector.empty
 ):
-  val signals: Vector[Signal[?]] = declaredSignals ++ signalProperties.map(_.declaration)
+  val signals: Vector[Signal[?]] =
+    declaredSignals ++ signalProperties.map(_.declaration)
   Names.interface(name)
-  Vector(methods.map(_.name), properties.map(_.name), signals.map(_.name)).foreach { names =>
-    require(names.distinct == names, s"Duplicate members on $name")
-  }
+  Vector(methods.map(_.name), properties.map(_.name), signals.map(_.name))
+    .foreach { names =>
+      require(names.distinct == names, s"Duplicate members on $name")
+    }
 
   def signal[S](name: String, arguments: Arguments[S]): Signal[S] =
-    val declaration = signals.find(_.name == name)
-      .getOrElse(throw DBusException(DBusError.Encoding(s"Unknown signal ${this.name}.$name")))
+    val declaration = signals
+      .find(_.name == name)
+      .getOrElse(
+        throw DBusException(
+          DBusError.Encoding(s"Unknown signal ${this.name}.$name")
+        )
+      )
     if declaration.arguments.signature != arguments.signature then
-      throw DBusException(DBusError.Encoding(s"Wrong argument signature for ${this.name}.$name"))
+      throw DBusException(
+        DBusError.Encoding(s"Wrong argument signature for ${this.name}.$name")
+      )
     Signal.of(name, arguments, declaration.argumentNames)
 
   private[scbus] def xml(service: A): String =
-    def args(arguments: Arguments[?], names: List[String], direction: String): String =
+    def args(
+        arguments: Arguments[?],
+        names: List[String],
+        direction: String
+    ): String =
       arguments.codecs.zipWithIndex.map { (codec, index) =>
         val name = names.lift(index).fold("")(value => s""" name="$value"""")
-        val dir = if direction.isEmpty then "" else s""" direction="$direction""""
+        val dir =
+          if direction.isEmpty then "" else s""" direction="$direction""""
         s"""<arg type="${codec.signature}"$name$dir/>"""
       }.mkString
     val methodXml = methods.map { method =>
-      s"""<method name="${method.name}">${args(method.input, method.argumentNames, "in")}${args(method.output, Nil, "out")}</method>"""
+      s"""<method name="${method.name}">${args(
+          method.input,
+          method.argumentNames,
+          "in"
+        )}${args(method.output, Nil, "out")}</method>"""
     }.mkString
     val propertyXml = properties.map { property =>
       s"""<property name="${property.name}" type="${property.codec.signature}" access="${property.access.wire}"><annotation name="org.freedesktop.DBus.Property.EmitsChangedSignal" value="${property.changePolicy.wire}"/></property>"""
     }.mkString
-    val signalXml = (declaredSignals ++ signalProperties.map(_.describe(service))).map { signal =>
-      s"""<signal name="${signal.name}">${args(signal.arguments, signal.argumentNames, "")}</signal>"""
-    }.mkString
+    val signalXml =
+      (declaredSignals ++ signalProperties.map(_.describe(service))).map {
+        signal =>
+          s"""<signal name="${signal.name}">${args(
+              signal.arguments,
+              signal.argumentNames,
+              ""
+            )}</signal>"""
+      }.mkString
     s"""<node><interface name="$name">$methodXml$propertyXml$signalXml</interface></node>"""
 
 object InterfaceDef:
   inline given derivedBinding[A <: DBusObject]: InterfaceDef[A] = derived[A]()
 
   inline def derived[A <: DBusObject](): InterfaceDef[A] =
-    ${ContractDerivation.derive[A]}
+    ${ ContractDerivation.derive[A] }
