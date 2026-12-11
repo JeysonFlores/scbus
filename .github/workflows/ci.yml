@@ -34,6 +34,6 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y clang libglib2.0-dev pkg-config
 
-      - name: Compile Scala sources and tests and link the native executable
+      - name: Compile Scala sources and tests and link a release executable
         if: matrix.check == 'Compile'
-        run: sbt -batch "Test / compile" nativeLink
+        run: sbt -batch "Test / compile" nativeLinkReleaseFast
