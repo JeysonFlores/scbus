@@ -1,0 +1,39 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: ${{ matrix.check }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        check: [Format, Compile]
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: sbt
+      - uses: sbt/setup-sbt@v1
+
+      - name: Check Scala and sbt formatting
+        if: matrix.check == 'Format'
+        run: sbt -batch scalafmtCheckAll scalafmtSbtCheck
+
+      - name: Install Scala Native and GLib build dependencies
+        if: matrix.check == 'Compile'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang libglib2.0-dev pkg-config
+
+      - name: Compile Scala sources and tests and link the native executable
+        if: matrix.check == 'Compile'
+        run: sbt -batch "Test / compile" nativeLink

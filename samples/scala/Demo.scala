@@ -31,7 +31,9 @@ trait Demo extends DBusObject:
 
   final val Pong = DBusSignal[(Int, String)](args = Array("count", "msg"))
   final val CounterMilestone = DBusSignal[Tuple1[Int]](
-    args = Array("count"), name = Some("CounterMultipleOfTen"))
+    args = Array("count"),
+    name = Some("CounterMultipleOfTen")
+  )
 
 final class DemoServer extends Demo:
   private var counter = 0
@@ -69,7 +71,9 @@ final class DemoServer extends Demo:
     count
 
   def PingError(): Unit =
-    throw DBusException(DBusError.Remote("org.example.DemoError.SomeError", "There was an error!"))
+    throw DBusException(
+      DBusError.Remote("org.example.DemoError.SomeError", "There was an error!")
+    )
 
 def demoProxy(
     bus: Connection,
@@ -102,6 +106,6 @@ def demoProxy(
         println(s"Counter reached $count")
       }
   }
-  */
+   */
 
   demo
