@@ -3,10 +3,45 @@ import scala.sys.process._
 scalaVersion := "3.3.6"
 
 name := "scbus"
+organization := "io.github.jeysonflores"
+version := "1.0.0"
+description := "A typed D-Bus library for Scala Native"
+homepage := Some(url("https://github.com/JeysonFlores/scbus"))
+licenses := Seq("MIT" -> url("https://opensource.org/license/mit"))
+scmInfo := Some(
+  ScmInfo(
+    url("https://github.com/JeysonFlores/scbus"),
+    "scm:git:https://github.com/JeysonFlores/scbus.git",
+    Some("scm:git:ssh://git@github.com/JeysonFlores/scbus.git")
+  )
+)
+developers := List(
+  Developer(
+    "jeysonflores",
+    "Jeyson Flores",
+    "",
+    url("https://github.com/JeysonFlores")
+  )
+)
+
+publishMavenStyle := true
+pomIncludeRepository := (_ => false)
+ThisBuild / publishTo := localStaging.value
 
 enablePlugins(ScalaNativePlugin)
 
 Compile / unmanagedSourceDirectories += baseDirectory.value / "samples" / "scala"
+
+Compile / packageBin / mappings ~= (_.filterNot(
+  _._2.startsWith("scbus/example/")
+))
+Compile / packageBin / mappings += ((baseDirectory.value / "LICENSE") -> "META-INF/LICENSE")
+Compile / packageSrc / mappings := {
+  val sampleDirectory = baseDirectory.value.toPath.resolve("samples")
+  (Compile / packageSrc / mappings).value
+    .filterNot(_._1.toPath.startsWith(sampleDirectory))
+}
+Compile / packageSrc / mappings += ((baseDirectory.value / "LICENSE") -> "META-INF/LICENSE")
 
 lazy val ApiDoc = config("apiDoc").extend(Compile).hide
 

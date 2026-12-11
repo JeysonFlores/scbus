@@ -90,8 +90,8 @@ final class Connection private (
 
   private case class Export(
       id: CUnsignedInt,
-      service: DBusObject,
-      definition: InterfaceDef[DBusObject],
+      service: DBusInterface,
+      definition: InterfaceDef[DBusInterface],
       token: AnyRef
   )
 
@@ -284,7 +284,7 @@ final class Connection private (
       body: Handle
   ): Handle =
     children(body) { args =>
-      def property: Property[DBusObject] =
+      def property: Property[DBusInterface] =
         val name = summon[Codec[String]].read(args(1))
         entry.definition.properties.find(_.name == name).getOrElse {
           throw DBusException(
@@ -369,7 +369,7 @@ final class Connection private (
           ()
       }
 
-  def `export`[A <: DBusObject](path: ObjectPath, service: A)(using
+  def `export`[A <: DBusInterface](path: ObjectPath, service: A)(using
       definition: InterfaceDef[A]
   ): Registration =
     exportObject(path, ExportBinding(service, definition))
@@ -392,7 +392,7 @@ final class Connection private (
     )
     // One service instance has one attachment, even when it supplies several interfaces.
     val grouped = entries.foldLeft(
-      Vector.empty[(DBusObject, Vector[(DBusObject, InterfaceDef[DBusObject])])]
+      Vector.empty[(DBusInterface, Vector[(DBusInterface, InterfaceDef[DBusInterface])])]
     ) { (groups, entry) =>
       val index = groups.indexWhere(group => group._1 eq entry._1)
       if index < 0 then groups :+ (entry._1 -> Vector(entry))
@@ -400,7 +400,7 @@ final class Connection private (
     }
     val token = new Object
     val registered = mutable.ArrayBuffer.empty[((String, String), CUnsignedInt)]
-    val attached = mutable.ArrayBuffer.empty[DBusObject]
+    val attached = mutable.ArrayBuffer.empty[DBusInterface]
     gate.synchronized {
       requireOpen()
       if entries.exists { (_, definition) =>
@@ -566,8 +566,8 @@ final class Connection private (
   private def notifyProperty(
       path: ObjectPath,
       interface: String,
-      property: Property[DBusObject],
-      service: DBusObject
+      property: Property[DBusInterface],
+      service: DBusInterface
   ): Unit =
     val signal = Connection.propertiesChanged
     val standard = "org.freedesktop.DBus.Properties"
@@ -793,9 +793,9 @@ final class Connection private (
       Native.scbus_close(handle)
   }
 
-final case class ExportBinding[A <: DBusObject](
+final case class ExportBinding[A <: DBusInterface](
     service: A,
     definition: InterfaceDef[A]
 ):
-  private[scbus] def erased: (DBusObject, InterfaceDef[DBusObject]) =
-    (service, definition.asInstanceOf[InterfaceDef[DBusObject]])
+  private[scbus] def erased: (DBusInterface, InterfaceDef[DBusInterface]) =
+    (service, definition.asInstanceOf[InterfaceDef[DBusInterface]])

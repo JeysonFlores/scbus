@@ -5,8 +5,8 @@ import scbus.*
 enum MyCustomEnum:
   case Foo, Bar, Baz
 
-@DBusInterface("org.example.EnumProperties")
-trait EnumProperties extends DBusObject:
+@DBusInterfaceName("org.example.EnumProperties")
+trait EnumProperties extends DBusInterface:
   @DBusProperty(access = ReadWrite, emitsChanged = ChangePolicy.Silent)
   def MyEnumProperty: MyCustomEnum
 

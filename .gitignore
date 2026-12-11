@@ -57,3 +57,4 @@ project/**/metals.sbt
 
 .bsp
 .scala-build
+/secrets.env

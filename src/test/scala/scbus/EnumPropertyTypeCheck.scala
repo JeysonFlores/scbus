@@ -8,8 +8,8 @@ object EnumPropertyTypeCheck:
     inline if !typeChecks("""
       enum Basic:
         case HTTPServer, QuietOutput
-      @DBusInterface("org.example.EnumProperty")
-      trait Contract extends DBusObject:
+      @DBusInterfaceName("org.example.EnumProperty")
+      trait Contract extends DBusInterface:
         @DBusProperty(access = ReadOnly)
         def Mode: Basic
       InterfaceDef.derived[Contract]()
@@ -19,8 +19,8 @@ object EnumPropertyTypeCheck:
       enum WithPayload:
         case Empty
         case Data(value: Int)
-      @DBusInterface("org.example.EnumProperty")
-      trait Contract extends DBusObject:
+      @DBusInterfaceName("org.example.EnumProperty")
+      trait Contract extends DBusInterface:
         @DBusProperty(access = ReadOnly)
         def Mode: WithPayload
       InterfaceDef.derived[Contract]()
@@ -29,8 +29,8 @@ object EnumPropertyTypeCheck:
     inline if typeChecks("""
       enum WithConstructor(val id: Int):
         case First extends WithConstructor(0)
-      @DBusInterface("org.example.EnumProperty")
-      trait Contract extends DBusObject:
+      @DBusInterfaceName("org.example.EnumProperty")
+      trait Contract extends DBusInterface:
         @DBusProperty(access = ReadOnly)
         def Mode: WithConstructor
       InterfaceDef.derived[Contract]()
@@ -39,8 +39,8 @@ object EnumPropertyTypeCheck:
     inline if typeChecks("""
       enum DuplicateNames:
         case HTTPServer, HttpServer
-      @DBusInterface("org.example.EnumProperty")
-      trait Contract extends DBusObject:
+      @DBusInterfaceName("org.example.EnumProperty")
+      trait Contract extends DBusInterface:
         @DBusProperty(access = ReadOnly)
         def Mode: DuplicateNames
       InterfaceDef.derived[Contract]()

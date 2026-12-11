@@ -15,8 +15,8 @@ final case class MyStruct(
     field5: NestedStruct
 ) derives Codec
 
-@DBusInterface("org.example.CustomStruct")
-trait CustomStruct extends DBusObject:
+@DBusInterfaceName("org.example.CustomStruct")
+trait CustomStruct extends DBusInterface:
   @DBusProperty(access = ReadOnly, emitsChanged = ChangePolicy.Silent)
   def MyStructProperty: MyStruct
 

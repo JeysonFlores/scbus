@@ -3,7 +3,7 @@ package scbus
 import scala.annotation.StaticAnnotation
 import zio.{Task, ZIO}
 
-final class DBusInterface(val name: String) extends StaticAnnotation
+final class DBusInterfaceName(val name: String) extends StaticAnnotation
 final class DBusMethod(val name: String = "") extends StaticAnnotation
 final class DBusProperty(
     val name: String = "",
@@ -104,7 +104,7 @@ final class SignalProperty[Args <: Tuple] private[scbus] (
   inline def emit(inline arguments: Any*): Unit =
     ${ ContractDerivation.emit[Args]('{ this }, 'arguments) }
 
-final class SignalBinding[A <: DBusObject](
+final class SignalBinding[A <: DBusInterface](
     private[scbus] val declaration: Signal[?],
     private[scbus] val field: A => SignalProperty[?]
 ):
@@ -126,7 +126,7 @@ private[scbus] final class ObjectBinding(
     val propertyChanged: (String, String) => Unit
 )
 
-trait DBusObject:
+trait DBusInterface:
   private var objectBinding: Option[ObjectBinding] = None
 
   private[scbus] final def attach(binding: ObjectBinding): Unit = synchronized {
@@ -181,7 +181,7 @@ trait DBusObject:
     )
   }
 
-final class Method[A <: DBusObject] private[scbus] (
+final class Method[A <: DBusInterface] private[scbus] (
     val name: String,
     private[scbus] val input: Arguments[?],
     private[scbus] val output: Arguments[?],
@@ -190,7 +190,7 @@ final class Method[A <: DBusObject] private[scbus] (
 )
 
 object Method:
-  def sync[A <: DBusObject, In, Out](
+  def sync[A <: DBusInterface, In, Out](
       name: String,
       input: Arguments[In],
       output: Arguments[Out],
@@ -200,7 +200,7 @@ object Method:
       ZIO.attempt(run(service, args))
     )
 
-  def async[A <: DBusObject, In, Out](
+  def async[A <: DBusInterface, In, Out](
       name: String,
       input: Arguments[In],
       output: Arguments[Out],
@@ -210,7 +210,7 @@ object Method:
       run(service, args)
     )
 
-  def withSender[A <: DBusObject, In, Out](
+  def withSender[A <: DBusInterface, In, Out](
       name: String,
       input: Arguments[In],
       output: Arguments[Out],
@@ -234,7 +234,7 @@ object Method:
           .map(output.encode)
     )
 
-final class Property[A <: DBusObject] private[scbus] (
+final class Property[A <: DBusInterface] private[scbus] (
     val name: String,
     val access: PropertyAccess,
     val changePolicy: ChangePolicy,
@@ -244,7 +244,7 @@ final class Property[A <: DBusObject] private[scbus] (
 )
 
 object Property:
-  def read[A <: DBusObject, V: Codec](name: String, change: ChangePolicy)(
+  def read[A <: DBusInterface, V: Codec](name: String, change: ChangePolicy)(
       get: A => V
   ): Property[A] =
     Names.member(name)
@@ -257,7 +257,7 @@ object Property:
       None
     )
 
-  def write[A <: DBusObject, V: Codec](name: String, change: ChangePolicy)(
+  def write[A <: DBusInterface, V: Codec](name: String, change: ChangePolicy)(
       set: (A, V) => Unit
   ): Property[A] =
     Names.member(name)
@@ -270,7 +270,7 @@ object Property:
       Some((service, value) => set(service, value.asInstanceOf[V]))
     )
 
-  def readWrite[A <: DBusObject, V: Codec](name: String, change: ChangePolicy)(
+  def readWrite[A <: DBusInterface, V: Codec](name: String, change: ChangePolicy)(
       get: A => V,
       set: (A, V) => Unit
   ): Property[A] =
@@ -284,7 +284,7 @@ object Property:
       Some((service, value) => set(service, value.asInstanceOf[V]))
     )
 
-final class InterfaceDef[A <: DBusObject](
+final class InterfaceDef[A <: DBusInterface](
     val name: String,
     val methods: Vector[Method[A]] = Vector.empty,
     val properties: Vector[Property[A]] = Vector.empty,
@@ -347,10 +347,10 @@ final class InterfaceDef[A <: DBusObject](
     s"""<node><interface name="$name">$methodXml$propertyXml$signalXml</interface></node>"""
 
 object InterfaceDef:
-  inline given derivedBinding[A <: DBusObject]: InterfaceDef[A] = derived[A]()
+  inline given derivedBinding[A <: DBusInterface]: InterfaceDef[A] = derived[A]()
 
   /** Validates the annotated contract at compile time and builds its dispatch
     * and introspection metadata.
     */
-  inline def derived[A <: DBusObject](): InterfaceDef[A] =
+  inline def derived[A <: DBusInterface](): InterfaceDef[A] =
     ${ ContractDerivation.derive[A] }

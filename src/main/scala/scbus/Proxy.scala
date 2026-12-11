@@ -130,7 +130,7 @@ extension (connection: Connection)
   /** Builds a typed client view from the contract. Subscriptions configured
     * through its builder are released when the resulting proxy closes.
     */
-  transparent inline def buildProxy[A <: DBusObject](
+  transparent inline def buildProxy[A <: DBusInterface](
       address: ObjectAddress
   ): Any =
     ${ ContractDerivation.proxy[A]('connection, 'address) }

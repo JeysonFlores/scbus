@@ -22,8 +22,8 @@ TBD
 ## Features & Examples
 ### Interface definition based on Traits
 ```scala
-@DBusInterface("com.mycompany.myservice.myiface")
-trait MyServiceIface extends DBusObject:
+@DBusInterfaceName("com.mycompany.myservice.myiface")
+trait MyServiceIface extends DBusInterface:
   @DBusProperty(access = ReadOnly, emitsChanged = ChangePolicy.Silent)
   def isBluetoothEnabled: Boolean
 
@@ -37,8 +37,8 @@ trait MyServiceIface extends DBusObject:
 enum ConnectionType:
   case HTTP, Bluetooth, USB
 
-@DBusInterface("com.mycompany.myservice.example")
-trait Foo extends DBusObject:
+@DBusInterfaceName("com.mycompany.myservice.example")
+trait Foo extends DBusInterface:
   @DBusProperty(access = ReadOnly, emitsChanged = ChangePolicy.Silent)
   def connectionType: ConnectionType
 ``` 
@@ -48,8 +48,8 @@ trait Foo extends DBusObject:
 final case class Point(x: Int, y: Int) derives Codec /* DBus signature: (ii) */
 final case class Point3D(x: Int, y: Int, z: Int) derives Codec /* DBus signature:  (iii) */
 
-@DBusInterface("com.mycompany.myservice.drawservice")
-trait DrawService extends DBusObject:
+@DBusInterfaceName("com.mycompany.myservice.drawservice")
+trait DrawService extends DBusInterface:
   @DBusMethod
   def draw2DPoint(point: Point): Unit
 
@@ -61,8 +61,8 @@ trait DrawService extends DBusObject:
 ``` scala
 final case class Task(title: String, body: String, deadline: UInt32) derives Codec /* dedaline as a Unix timestamp */
 
-@DBusInterface("com.mycompany.myservice.todo")
-trait TodoService extends DBusObject:
+@DBusInterfaceName("com.mycompany.myservice.todo")
+trait TodoService extends DBusInterface:
   @DBusMethod
   def getCompletedTasks(): Map[String, Vector[Task]] /* DBus signature: a{sa(ssu)} */
 

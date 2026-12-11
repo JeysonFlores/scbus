@@ -271,7 +271,7 @@ private object ContractDerivation:
 
       '{ Codec.enumProperty[A]($encode, $decode) }
 
-  def derive[A <: DBusObject: Type](using
+  def derive[A <: DBusInterface: Type](using
       quotes: Quotes
   ): Expr[InterfaceDef[A]] =
     import quotes.reflect.*
@@ -282,11 +282,11 @@ private object ContractDerivation:
     def annotation[T: Type](symbol: Symbol): Option[Term] =
       symbol.getAnnotation(TypeRepr.of[T].typeSymbol)
 
-    val interface = annotation[DBusInterface](contract)
+    val interface = annotation[DBusInterfaceName](contract)
       .map(marker => wireName(marker))
       .getOrElse {
         report.errorAndAbort(
-          s"${contract.name} needs a @DBusInterface annotation"
+          s"${contract.name} needs a @DBusInterfaceName annotation"
         )
       }
 
@@ -563,7 +563,7 @@ private object ContractDerivation:
       )
     }
 
-  def proxy[A <: DBusObject: Type](
+  def proxy[A <: DBusInterface: Type](
       connection: Expr[Connection],
       address: Expr[ObjectAddress]
   )(using quotes: Quotes): Expr[Any] =

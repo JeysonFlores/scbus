@@ -3,8 +3,8 @@ package scbus
 import scala.compiletime.error
 import scala.compiletime.testing.typeChecks
 
-@DBusInterface("org.example.MemberNames")
-trait MemberNames extends DBusObject:
+@DBusInterfaceName("org.example.MemberNames")
+trait MemberNames extends DBusInterface:
   @DBusMethod("LegacyPing")
   def Ping(): Int
 

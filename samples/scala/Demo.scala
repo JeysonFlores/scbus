@@ -6,8 +6,8 @@ import scala.concurrent.Promise
 enum DemoOutputMode:
   case NormalOutput, QuietOutput
 
-@DBusInterface("org.example.Demo")
-trait Demo extends DBusObject:
+@DBusInterfaceName("org.example.Demo")
+trait Demo extends DBusInterface:
   @DBusProperty(access = ReadOnly, emitsChanged = ChangePolicy.Silent)
   def Counter: Int
 
