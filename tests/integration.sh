@@ -73,37 +73,39 @@ check_scala_client() {
 
 start_server "$binary" server
 rg -q 'interface org.example.Demo' "$directory/introspection"
-rg -q 'PingWithSender\(in  s msg,' "$directory/introspection"
-rg -q 'Pong\(i count,' "$directory/introspection"
-rg -q 'readonly i Counter' "$directory/introspection"
-rg -q 'readwrite s OutputMode' "$directory/introspection"
-rg -qx '\(<0>,\)' <<<"$(gcall org.freedesktop.DBus.Properties.Get "$destination" Counter)"
+rg -q 'ping_with_sender\(in  s message_text,' "$directory/introspection"
+rg -A1 'ping_with_sender\(' "$directory/introspection" | rg -q 'out i reply_count\)'
+rg -A1 'ping_with_signal\(' "$directory/introspection" | rg -q 'out i arg_1\)'
+rg -q 'pong\(i count,' "$directory/introspection"
+rg -q 'readonly i counter' "$directory/introspection"
+rg -q 'readwrite s output_mode' "$directory/introspection"
+rg -qx '\(<0>,\)' <<<"$(gcall org.freedesktop.DBus.Properties.Get "$destination" counter)"
 
 check_scala_client --counter
 rg -qx 'Counter: 3' "$directory/client.log"
 rg -qx 'Output mode: NormalOutput' "$directory/client.log"
-rg -Fxq "(<'normal_output'>,)" <<<"$(gcall org.freedesktop.DBus.Properties.Get "$destination" OutputMode)"
-gcall org.freedesktop.DBus.Properties.Set "$destination" OutputMode "<'quiet_output'>" >/dev/null
-rg -Fxq "(<'quiet_output'>,)" <<<"$(gcall org.freedesktop.DBus.Properties.Get "$destination" OutputMode)"
-if gcall org.freedesktop.DBus.Properties.Set "$destination" OutputMode "<'unknown_output'>" >"$directory/error" 2>&1; then
+rg -Fxq "(<'normal_output'>,)" <<<"$(gcall org.freedesktop.DBus.Properties.Get "$destination" output_mode)"
+gcall org.freedesktop.DBus.Properties.Set "$destination" output_mode "<'quiet_output'>" >/dev/null
+rg -Fxq "(<'quiet_output'>,)" <<<"$(gcall org.freedesktop.DBus.Properties.Get "$destination" output_mode)"
+if gcall org.freedesktop.DBus.Properties.Set "$destination" output_mode "<'unknown_output'>" >"$directory/error" 2>&1; then
   echo "Unknown enum value was accepted" >&2
   exit 1
 fi
 rg -q 'org.freedesktop.DBus.Error.InvalidArgs' "$directory/error"
-rg -Fxq "(<'quiet_output'>,)" <<<"$(gcall org.freedesktop.DBus.Properties.Get "$destination" OutputMode)"
-gcall org.freedesktop.DBus.Properties.Set "$destination" OutputMode "<'normal_output'>" >/dev/null
-rg -qx '\(<3>,\)' <<<"$(gcall org.freedesktop.DBus.Properties.Get "$destination" Counter)"
-rg -q "'Counter': <3>" <<<"$(gcall org.freedesktop.DBus.Properties.GetAll "$destination")"
+rg -Fxq "(<'quiet_output'>,)" <<<"$(gcall org.freedesktop.DBus.Properties.Get "$destination" output_mode)"
+gcall org.freedesktop.DBus.Properties.Set "$destination" output_mode "<'normal_output'>" >/dev/null
+rg -qx '\(<3>,\)' <<<"$(gcall org.freedesktop.DBus.Properties.Get "$destination" counter)"
+rg -q "'counter': <3>" <<<"$(gcall org.freedesktop.DBus.Properties.GetAll "$destination")"
 rg -q 'Scala ping with sender, from: :[0-9]+\.[0-9]+' "$directory/server.log"
-if gcall org.example.Demo.PingError >"$directory/error" 2>&1; then
-  echo "PingError returned successfully" >&2
+if gcall org.example.Demo.ping_error >"$directory/error" 2>&1; then
+  echo "ping_error returned successfully" >&2
   exit 1
 fi
 rg -q 'org.example.DemoError.SomeError' "$directory/error"
 echo "Scala Native client, server and gdbus checks passed."
 
-if command -v valac >/dev/null; then
-  samples=$(cd "$(dirname "$0")/../samples" && pwd)
+samples=$(cd "$(dirname "$0")/../samples" && pwd)
+if command -v valac >/dev/null && [[ -f "$samples/server.vala" && -f "$samples/client.vala" ]]; then
   valac --pkg gio-2.0 --directory="$directory" -o vala-server "$samples/server.vala"
   valac --pkg gio-2.0 --directory="$directory" -o vala-client "$samples/client.vala"
   "$directory/vala-client" >"$directory/vala-client.log" 2>&1
@@ -116,8 +118,8 @@ fi
 
 stop_server
 start_server "$binary" server
-rg -q 'CounterMultipleOfTen\(i count\)' "$directory/introspection"
-if rg -q 'CounterMilestone\(' "$directory/introspection"; then
+rg -q 'counter_multiple_of_ten\(i count\)' "$directory/introspection"
+if rg -q 'counter_milestone\(' "$directory/introspection"; then
   echo "The Scala field name leaked into D-Bus introspection" >&2
   exit 1
 fi
@@ -128,4 +130,4 @@ fi
 rg -qx 'Counter reached 10' "$directory/client.log"
 rg -qx 'Pong 10: Scala ping with signal' "$directory/client.log"
 rg -qx 'Counter: 11' "$directory/client.log"
-echo "The client received CounterMultipleOfTen and continued until Pong."
+echo "The client received counter_multiple_of_ten and continued until pong."
