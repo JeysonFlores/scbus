@@ -19,6 +19,24 @@
 
 TBD
 
+## ZIO handler diagnostics
+
+By default, scbus skips ZIO root registration for incoming D-Bus method and
+property handlers to reduce memory growth under load. To include active handlers
+in `Fiber.roots` and `Fiber.dumpAll` when your ZIO runtime tracks roots, enable
+diagnostics when creating the application.
+
+```scala
+import scbus.DBusApplication
+
+val application = DBusApplication.scoped(allowZIODebug = true)
+```
+
+`DBusApplication.scoped` keeps the default (`false`). The setting applies to
+all session and system connections opened by that application. Other applications
+and daemon fibers started by handlers retain their own ZIO tracking settings.
+If you extend `DBusApp`, use `override protected def allowZIODebug: Boolean = true`.
+
 ## Features & Examples
 ### Interface definition based on Traits
 ```scala
@@ -32,6 +50,28 @@ trait MyServiceIface extends DBusInterface:
 
   final val DeviceConnected = DBusSignal[(String, String)](args = Array("address", "device_name"))
 ``` 
+### Scala enums
+
+Use `derives Codec` for enums in method arguments, return values, signals, and structs. DBus properties also support simple enums without an explicit codec.
+
+```scala
+enum Transport derives Codec:
+  case HTTPServer, Bluetooth, USB
+
+final case class Request(mode: Transport) derives Codec
+
+@DBusInterfaceName("com.mycompany.myservice.transport")
+trait TransportService extends DBusInterface:
+  @DBusMethod
+  def connect(mode: Transport): Transport
+
+  final val changed = DBusSignal[Tuple1[Transport]](args = Array("mode"))
+```
+
+The wire type is a DBus string (`s`). Values must match the generated snake_case names exactly (`http_server`, `bluetooth`, or `usb`). Derivation rejects parameterized enums, cases with payloads, and duplicate wire names at compile time.
+
+An unknown value in a method argument returns `org.freedesktop.DBus.Error.InvalidArgs` before the handler runs. A malformed signal is logged and skipped. Decoding an unknown value in a reply or with `Variant.as` raises a `DBusException` with `DBusError.Decoding`.
+
 ### Scala enums as DBus properties
 ``` scala
 enum ConnectionType:
