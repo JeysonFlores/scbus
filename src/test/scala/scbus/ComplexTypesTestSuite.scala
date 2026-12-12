@@ -255,6 +255,25 @@ object ComplexTypesTestSuite:
     val environment = Vector("LANG" -> "en_US.UTF-8", "TZ" -> "America/Phoenix")
     assertSignature("a(ss)", environment)
 
+  private def snapshotLifetime(): Unit =
+    val payload = Vector.tabulate(4096)(i => UInt8(i % 256))
+    val snapshot = Variant(
+      Map("bytes" -> Variant(payload), "empty" -> Variant(Vector.empty[Int]))
+    )
+    for _ <- 1 to 3 do
+      val decoded = snapshot.as[Map[String, Variant]]
+      assert(decoded("bytes").as[Vector[UInt8]] == payload)
+      assert(decoded("empty").as[Vector[Int]].isEmpty)
+    assertSignature("a(ss)", Vector("a'b" -> "Café", "" -> "\\"))
+    assertSignature("a{is}", Map.empty[Int, String])
+
+  private def partialEncodingFailure(): Unit =
+    try
+      Variant(Vector(1 -> "valid", 2 -> "invalid\u0000string"))
+      assert(false, "Expected embedded NUL to be rejected")
+    catch case _: IllegalArgumentException => ()
+    assertSignature("a(is)", Vector(1 -> "valid", 2 -> "also valid"))
+
   def main(args: Array[String]): Unit =
     rejectsMissingElementCodec()
     rejectsEmptyStruct()
@@ -284,3 +303,5 @@ object ComplexTypesTestSuite:
     playbackPlanSignature()
     calibrationMatrixSignature()
     environmentEntriesSignature()
+    snapshotLifetime()
+    partialEncodingFailure()

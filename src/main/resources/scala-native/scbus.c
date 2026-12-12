@@ -236,6 +236,14 @@ GVariant *scbus_parse(const char *signature, const char *value, char **message) 
     return variant;
 }
 
+/* GBytes copies the Scala buffer so the returned variant can outlive it. */
+GVariant *scbus_restore(const char *signature, const guint8 *data, gsize size) {
+    GBytes *bytes = g_bytes_new(data, size);
+    GVariant *value = g_variant_new_from_bytes(G_VARIANT_TYPE(signature), bytes, FALSE);
+    g_bytes_unref(bytes);
+    return value;
+}
+
 GVariantBuilder *scbus_dict_new(void) {
     return g_variant_builder_new(G_VARIANT_TYPE_VARDICT);
 }

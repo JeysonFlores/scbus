@@ -72,7 +72,13 @@ private[scbus] object Native:
   def g_variant_unref(value: Handle): Unit = extern
   def g_variant_get_type_string(value: Handle): CString = extern
   def g_variant_get_string(value: Handle, length: Ptr[CSize]): CString = extern
-  def g_variant_print(value: Handle, typeAnnotate: CInt): CString = extern
+  def g_variant_get_size(value: Handle): CSize = extern
+  def g_variant_get_data(value: Handle): Handle = extern
+  def scbus_restore(signature: CString, data: Handle, size: CSize): Handle =
+    extern
+  def g_variant_builder_new(signature: CString): Handle = extern
+  def g_variant_builder_add_value(builder: Handle, value: Handle): Unit = extern
+  def g_variant_new_dict_entry(key: Handle, value: Handle): Handle = extern
   def g_variant_n_children(value: Handle): CSize = extern
   def g_variant_get_child_value(value: Handle, index: CSize): Handle = extern
   def g_variant_new_boolean(value: CInt): Handle = extern
@@ -106,6 +112,17 @@ private[scbus] object NativeValue:
     if value == null then ""
     else fromCString(value, java.nio.charset.StandardCharsets.UTF_8)
 
+  // Signatures are ASCII. Allocate a Scala copy only for an error message.
+  def checkType(value: Handle, expected: String): Unit =
+    val sig = Native.g_variant_get_type_string(value)
+    var i = 0
+    while i < expected.length && sig(i) != 0 && sig(i).toChar == expected(i) do
+      i += 1
+    if i != expected.length || sig(i) != 0 then
+      throw DBusException(
+        DBusError.Decoding(s"Expected $expected, received ${text(sig)}")
+      )
+
   def cstring(value: String)(using Zone): CString =
     require(!value.contains('\u0000'), "D-Bus strings cannot contain NUL")
     toCString(value, java.nio.charset.StandardCharsets.UTF_8)
@@ -120,24 +137,38 @@ private[scbus] object NativeValue:
     val parsed = Native.scbus_parse(cstring(signature), cstring(value), problem)
     if parsed == null then
       throw DBusException(DBusError.Encoding(take(!problem)))
-    Native.g_variant_ref_sink(parsed)
+    // g_variant_parse already returns an owned, non-floating reference.
+    parsed
   }
 
-  def tuple(values: Vector[Handle]): Handle =
-    val children =
-      if values.isEmpty then null else stackalloc[Handle](values.size)
-    values.zipWithIndex.foreach { (value, index) => children(index) = value }
-    Native.g_variant_ref_sink(
-      Native.g_variant_new_tuple(children, values.size.toUSize)
-    )
+  // The builder retains non-floating children. Drop our reference immediately,
+  // and release any partially built container if an element fails to encode.
+  def build(signature: String)(fill: Handle => Unit): Handle =
+    val builder = Zone { Native.g_variant_builder_new(cstring(signature)) }
+    try
+      fill(builder)
+      Native.g_variant_ref_sink(Native.g_variant_builder_end(builder))
+    finally Native.g_variant_builder_unref(builder)
 
-  /** Keeps the child references alive for `use` and releases them before
-    * returning.
-    */
-  def children[A](value: Handle)(use: Vector[Handle] => A): A =
-    val values = Vector.tabulate(Native.g_variant_n_children(value).toInt) {
-      index =>
-        Native.g_variant_get_child_value(value, index.toUSize)
-    }
-    try use(values)
-    finally values.foreach(Native.g_variant_unref)
+  def tuple(size: Int)(encode: Int => Handle): Handle =
+    val fields = if size == 0 then null else stackalloc[Handle](size)
+    var count = 0
+    try
+      while count < size do
+        fields(count) = encode(count)
+        count += 1
+      Native.g_variant_ref_sink(
+        Native.g_variant_new_tuple(fields, size.toUSize)
+      )
+    finally
+      while count > 0 do
+        count -= 1
+        Native.g_variant_unref(fields(count))
+
+  def child[A](value: Handle, index: Int)(read: Handle => A): A =
+    release(Native.g_variant_get_child_value(value, index.toUSize))(read)
+
+  def mapChildren[A](value: Handle)(read: Handle => A): Vector[A] =
+    Vector.tabulate(Native.g_variant_n_children(value).toInt)(index =>
+      child(value, index)(read)
+    )

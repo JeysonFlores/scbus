@@ -221,8 +221,7 @@ final class Connection private (
         val body = Native.scbus_event_body(event)
         val isPropertyCall = interface == "org.freedesktop.DBus.Properties"
         val targetInterface =
-          if isPropertyCall then
-            children(body)(values => summon[Codec[String]].read(values.head))
+          if isPropertyCall then child(body, 0)(summon[Codec[String]].read)
           else interface
         val entry = gate
           .synchronized(exports.get((path, targetInterface)))
@@ -283,55 +282,51 @@ final class Connection private (
       member: String,
       body: Handle
   ): Handle =
-    children(body) { args =>
-      def property: Property[DBusInterface] =
-        val name = summon[Codec[String]].read(args(1))
-        entry.definition.properties.find(_.name == name).getOrElse {
-          throw DBusException(
-            DBusError.Remote("org.freedesktop.DBus.Error.UnknownProperty", name)
+    def property: Property[DBusInterface] =
+      val name = child(body, 1)(summon[Codec[String]].read)
+      entry.definition.properties.find(_.name == name).getOrElse {
+        throw DBusException(
+          DBusError.Remote("org.freedesktop.DBus.Error.UnknownProperty", name)
+        )
+      }
+
+    member match
+      case "Get" =>
+        val field = property
+        val value = field.get.get.apply(entry.service)
+        release(field.codec.encode(value)) { encoded =>
+          tuple(1)(_ =>
+            Native.g_variant_ref_sink(Native.g_variant_new_variant(encoded))
           )
         }
-
-      member match
-        case "Get" =>
-          val field = property
-          val value = field.get.get.apply(entry.service)
-          release(field.codec.encode(value)) { encoded =>
-            release(
-              Native.g_variant_ref_sink(Native.g_variant_new_variant(encoded))
-            ) { variant =>
-              tuple(Vector(variant))
-            }
+      case "Set" =>
+        val field = property
+        child(body, 2) { variant =>
+          child(variant, 0) { value =>
+            field.set.get.apply(entry.service, field.codec.read(value))
           }
-        case "Set" =>
-          val field = property
-          children(args(2)) { values =>
-            field.set.get.apply(entry.service, field.codec.read(values.head))
-          }
-          Arguments.empty.encode(())
-        case "GetAll" =>
-          val builder = Native.scbus_dict_new()
-          try
-            entry.definition.properties.foreach { field =>
-              field.get.foreach { getter =>
-                release(field.codec.encode(getter(entry.service))) { encoded =>
-                  Zone {
-                    Native.scbus_dict_add(builder, cstring(field.name), encoded)
-                  }
+        }
+        Arguments.empty.encode(())
+      case "GetAll" =>
+        val builder = Native.scbus_dict_new()
+        try
+          entry.definition.properties.foreach { field =>
+            field.get.foreach { getter =>
+              release(field.codec.encode(getter(entry.service))) { encoded =>
+                Zone {
+                  Native.scbus_dict_add(builder, cstring(field.name), encoded)
                 }
               }
             }
-            release(
-              Native.g_variant_ref_sink(Native.g_variant_builder_end(builder))
-            ) { dictionary =>
-              tuple(Vector(dictionary))
-            }
-          finally Native.g_variant_builder_unref(builder)
-        case _ =>
-          throw DBusException(
-            DBusError.Remote("org.freedesktop.DBus.Error.UnknownMethod", member)
+          }
+          tuple(1)(_ =>
+            Native.g_variant_ref_sink(Native.g_variant_builder_end(builder))
           )
-    }
+        finally Native.g_variant_builder_unref(builder)
+      case _ =>
+        throw DBusException(
+          DBusError.Remote("org.freedesktop.DBus.Error.UnknownMethod", member)
+        )
 
   def claimName(name: WellKnownName): Registration =
     gate.synchronized {
@@ -694,9 +689,7 @@ final class Connection private (
             throw DBusException(
               DBusError.Decoding("Expected a property variant")
             )
-          children(result)(values =>
-            children(values.head)(value => summon[Codec[A]].read(value.head))
-          )
+          child(result, 0)(variant => child(variant, 0)(summon[Codec[A]].read))
         }
     }
 
@@ -743,15 +736,11 @@ final class Connection private (
   ): Vector[Variant] =
     Names.interface(interface)
     Names.member(method)
-    val encoded = mutable.ArrayBuffer.empty[Handle]
-    try
-      arguments.foreach(argument => encoded += argument.encodeValue())
-      release(tuple(encoded.toVector)) { body =>
-        release(callNative(address, interface, method, body)) { reply =>
-          children(reply)(_.map(Variant.fromNative))
-        }
+    release(tuple(arguments.size)(i => arguments(i).encodeValue())) { body =>
+      release(callNative(address, interface, method, body)) { reply =>
+        mapChildren(reply)(Variant.fromNative)
       }
-    finally encoded.foreach(Native.g_variant_unref)
+    }
 
   def async[A](operation: => A, reply: Reply[A]): Unit =
     val effect = ZIO

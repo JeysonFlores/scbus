@@ -28,18 +28,21 @@ enum ChangePolicy(val wire: String):
   case Silent extends ChangePolicy("false")
 
 private[scbus] object Names:
+  private val memberPattern =
+    java.util.regex.Pattern.compile("[A-Za-z_][A-Za-z0-9_]*")
+  private val interfacePattern = java.util.regex.Pattern
+    .compile("[A-Za-z_][A-Za-z0-9_]*(\\.[A-Za-z_][A-Za-z0-9_]*)+")
+
   def member(value: String): String =
     require(
-      value.length <= 255 && value.matches("[A-Za-z_][A-Za-z0-9_]*"),
+      value.length <= 255 && memberPattern.matcher(value).matches(),
       s"Invalid D-Bus member: $value"
     )
     value
 
   def interface(value: String): String =
     require(
-      value.length <= 255 && value.matches(
-        "[A-Za-z_][A-Za-z0-9_]*(\\.[A-Za-z_][A-Za-z0-9_]*)+"
-      ),
+      value.length <= 255 && interfacePattern.matcher(value).matches(),
       s"Invalid D-Bus interface: $value"
     )
     value

@@ -69,11 +69,7 @@ trait Codec[A]:
   private[scbus] def decode(value: Handle): A
 
   private[scbus] final def read(value: Handle): A =
-    val actual = NativeValue.text(Native.g_variant_get_type_string(value))
-    if actual != signature then
-      throw DBusException(
-        DBusError.Decoding(s"Expected $signature, received $actual")
-      )
+    NativeValue.checkType(value, signature)
     try decode(value)
     catch
       case error: DBusException => throw error
@@ -164,23 +160,26 @@ object Codec:
   given [A](using item: Codec[A]): Codec[Vector[A]] with
     val signature = "a" + item.signature
     def encode(values: Vector[A]): Handle =
-      NativeValue.parse(
-        signature,
-        values.map(print(item, _)).mkString("[", ", ", "]")
-      )
+      NativeValue.build(signature) { builder =>
+        values.foreach { value =>
+          NativeValue.release(item.encode(value)) { encoded =>
+            Native.g_variant_builder_add_value(builder, encoded)
+          }
+        }
+      }
     def decode(value: Handle): Vector[A] =
-      NativeValue.children(value)(_.map(item.read))
+      NativeValue.mapChildren(value)(item.read)
 
   given [A, B](using first: Codec[A], second: Codec[B]): Codec[(A, B)] with
     val signature = s"(${first.signature}${second.signature})"
     def encode(value: (A, B)): Handle =
-      NativeValue.parse(
-        signature,
-        s"(${print(first, value._1)}, ${print(second, value._2)})"
+      NativeValue.tuple(2)(index =>
+        if index == 0 then first.encode(value._1) else second.encode(value._2)
       )
     def decode(value: Handle): (A, B) =
-      NativeValue.children(value)(items =>
-        (first.read(items(0)), second.read(items(1)))
+      (
+        NativeValue.child(value, 0)(first.read),
+        NativeValue.child(value, 1)(second.read)
       )
 
   given [K, V](using key: Codec[K], item: Codec[V]): Codec[Map[K, V]] with
@@ -193,22 +192,30 @@ object Codec:
       )
       s"a{${key.signature}${item.signature}}"
     def encode(values: Map[K, V]): Handle =
-      val entries =
-        values.iterator.map((k, v) => s"${print(key, k)}: ${print(item, v)}")
-      NativeValue.parse(signature, entries.mkString("{", ", ", "}"))
-    def decode(value: Handle): Map[K, V] = NativeValue.children(value) {
-      entries =>
-        entries.map { entry =>
-          NativeValue.children(entry)(fields =>
-            key.read(fields(0)) -> item.read(fields(1))
-          )
-        }.toMap
-    }
-
-  private def print[A](codec: Codec[A], value: A): String =
-    NativeValue.release(codec.encode(value))(encoded =>
-      NativeValue.take(Native.g_variant_print(encoded, 1))
-    )
+      NativeValue.build(signature) { builder =>
+        values.foreach { (k, v) =>
+          NativeValue.release(key.encode(k)) { encodedKey =>
+            NativeValue.release(item.encode(v)) { encodedValue =>
+              // The builder sinks the floating dictionary entry.
+              Native.g_variant_builder_add_value(
+                builder,
+                Native.g_variant_new_dict_entry(encodedKey, encodedValue)
+              )
+            }
+          }
+        }
+      }
+    def decode(value: Handle): Map[K, V] =
+      val result = Map.newBuilder[K, V]
+      val size = Native.g_variant_n_children(value).toInt
+      var index = 0
+      while index < size do
+        NativeValue.child(value, index) { entry =>
+          result += NativeValue.child(entry, 0)(key.read) ->
+            NativeValue.child(entry, 1)(item.read)
+        }
+        index += 1
+      result.result()
 
   private[scbus] def untyped[A](codec: Codec[A]): Codec[Any] =
     codec.asInstanceOf[Codec[Any]]
@@ -221,30 +228,24 @@ final class Arguments[A] private[scbus] (
     private[scbus] val unpack: A => Vector[Any],
     private[scbus] val pack: Vector[Any] => A
 ):
-  def signature: String = codecs.map(_.signature).mkString
+  private lazy val fieldsSignature = codecs.map(_.signature).mkString
+  def signature: String = fieldsSignature
+  private lazy val expected = s"($signature)"
 
   private[scbus] def encode(value: A): Handle =
-    val encoded = scala.collection.mutable.ArrayBuffer.empty[Handle]
-    try
-      codecs.zip(unpack(value)).foreach { (codec, argument) =>
-        encoded += codec.encode(argument)
-      }
-      NativeValue.tuple(encoded.toVector)
-    finally encoded.foreach(Native.g_variant_unref)
+    val fields = unpack(value)
+    NativeValue.tuple(codecs.size)(i => codecs(i).encode(fields(i)))
 
   private[scbus] def decode(body: Handle): A =
-    val expected = s"($signature)"
-    val actual = NativeValue.text(Native.g_variant_get_type_string(body))
-    if expected != actual then
-      throw DBusException(
-        DBusError.Decoding(s"Expected $expected, received $actual")
-      )
+    NativeValue.checkType(body, expected)
     decodeFields(body)
 
   private[scbus] def decodeFields(body: Handle): A =
-    NativeValue.children(body) { values =>
-      pack(codecs.zip(values).map { (codec, value) => codec.read(value) })
-    }
+    pack(
+      Vector.tabulate(codecs.size)(i =>
+        NativeValue.child(body, i)(codecs(i).read)
+      )
+    )
 
 object Arguments:
   def fields(codecs: Vector[Codec[Any]]): Arguments[Vector[Any]] =
@@ -364,7 +365,7 @@ object Signature:
 /** Holds a runtime-typed D-Bus value without retaining a native reference. */
 final class Variant private (
     val signature: Signature,
-    private val contents: String
+    private val contents: Array[Byte]
 ):
   def as[A](using codec: Codec[A]): A =
     NativeValue.release(encodeValue())(codec.read)
@@ -374,7 +375,16 @@ final class Variant private (
       throw DBusException(
         DBusError.Encoding("Unix file descriptor transfer is unavailable")
       )
-    NativeValue.parse(signature.value, contents)
+    Zone {
+      val data = if contents.isEmpty then null else contents.at(0)
+      Native.g_variant_ref_sink(
+        Native.scbus_restore(
+          NativeValue.cstring(signature.value),
+          data,
+          contents.length.toUSize
+        )
+      )
+    }
 
 object Variant:
   def apply[A](value: A)(using codec: Codec[A]): Variant =
@@ -388,7 +398,19 @@ object Variant:
       throw DBusException(
         DBusError.Decoding("Unix file descriptor transfer is unavailable")
       )
-    new Variant(signature, NativeValue.take(Native.g_variant_print(value, 1)))
+    // Snapshot the serialized bytes while the borrowed variant is alive.
+    val size = Native.g_variant_get_size(value)
+    if size > Int.MaxValue.toUSize then
+      throw DBusException(
+        DBusError.Decoding("Variant exceeds the maximum array size")
+      )
+    val contents = new Array[Byte](size.toInt)
+    if contents.nonEmpty then
+      val data = Native.g_variant_get_data(value)
+      if data == null then
+        throw DBusException(DBusError.Decoding("Missing variant data"))
+      scala.scalanative.libc.string.memcpy(contents.at(0), data, size)
+    new Variant(signature, contents)
 
   given Codec[Variant] with
     val signature = "v"
@@ -397,4 +419,4 @@ object Variant:
         Native.g_variant_ref_sink(Native.g_variant_new_variant(child))
       )
     def decode(value: Handle): Variant =
-      NativeValue.children(value)(items => fromNative(items.head))
+      NativeValue.child(value, 0)(fromNative)
