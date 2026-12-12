@@ -9,15 +9,54 @@
   <a href="https://github.com/energy-nim/units/blob/master/LICENSE">
     <img src="https://img.shields.io/badge/License-MIT-green.svg?style=for-the-badge">
   </a>
-  <a href="https://github.com/energy-nim/units/releases">
-    <img src="https://img.shields.io/badge/Release-%201.0.0-green.svg?style=for-the-badge">
+  <a href="https://github.com/JeysonFlores/scbus/releases">
+    <img src="https://img.shields.io/github/v/release/JeysonFlores/scbus?style=for-the-badge">
   </a>
 </p>
 
 
 ### Installation
 
-TBD
+Choose a published version from [GitHub Releases](https://github.com/JeysonFlores/scbus/releases). The example uses tag `v1.0.0`. Set `scbusVersion` without the leading `v`. The `native0.5_3` JAR targets Scala Native 0.5 and Scala 3.
+
+On Ubuntu, install the native build dependencies with `sudo apt-get install clang libglib2.0-dev pkg-config`. The example uses JDK 21.
+
+Add the Scala Native plugin in `project/plugins.sbt`.
+
+```scala
+addSbtPlugin("org.scala-native" % "sbt-scala-native" % "0.5.8")
+```
+
+In `build.sbt`, declare ZIO and scala-java-time explicitly because the direct JAR URL provides no transitive dependency metadata.
+
+```scala
+import scala.sys.process._
+
+scalaVersion := "3.3.6"
+enablePlugins(ScalaNativePlugin)
+
+val scbusVersion = "1.0.0"
+val release = s"https://github.com/JeysonFlores/scbus/releases/download/v$scbusVersion"
+
+libraryDependencies ++= Seq(
+  ("io.github.jeysonflores" %%% "scbus" % scbusVersion)
+    .from(s"$release/scbus_native0.5_3-$scbusVersion.jar"),
+  "dev.zio" %%% "zio" % "2.1.21",
+  "io.github.cquiroz" %%% "scala-java-time" % "2.6.0"
+)
+
+nativeConfig ~= { config =>
+  val compileFlags = Process(Seq("pkg-config", "--cflags", "gio-2.0")).!!.trim
+  val linkFlags = Process(Seq("pkg-config", "--libs", "gio-2.0")).!!.trim
+  config
+    .withCompileOptions(config.compileOptions ++ compileFlags.split("\\s+"))
+    .withLinkingOptions(config.linkingOptions ++ linkFlags.split("\\s+"))
+}
+```
+
+### Publishing a release
+
+Push a new tag in the form `vMAJOR.MINOR.PATCH` on the commit to release. For example, use `git tag v1.0.0` followed by `git push origin v1.0.0`. The Release workflow uses the tag version for packaging, runs the complex types suite, and attaches the library JAR, sources JAR, and `SHA256SUMS` to a GitHub Release. Use a new version for each release.
 
 ## ZIO handler diagnostics
 
