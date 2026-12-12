@@ -16,26 +16,22 @@
 
 
 ### Installation
+#### Requeriments
+- `libglib2.0-dev`
+- `pkg-config`
 
-Choose a published version from [GitHub Releases](https://github.com/JeysonFlores/scbus/releases). The example uses tag `v1.0.0`. Set `scbusVersion` without the leading `v`. The `native0.5_3` JAR targets Scala Native 0.5 and Scala 3.
-
-On Ubuntu, install the native build dependencies with `sudo apt-get install clang libglib2.0-dev pkg-config`. The example uses JDK 21.
-
-Add the Scala Native plugin in `project/plugins.sbt`.
-
+Since this is a Scala Native-only library, you should have the plugin added in `project/plugins.sbt`:
 ```scala
-addSbtPlugin("org.scala-native" % "sbt-scala-native" % "0.5.8")
+addSbtPlugin("org.scala-native" % "sbt-scala-native" % "0.5.8") /*Replace 0.5.8 with your latest stable Scala Native version */
 ```
-
-In `build.sbt`, declare ZIO and scala-java-time explicitly because the direct JAR URL provides no transitive dependency metadata.
-
+ZIO and scala-java-time are also needed as dependencies.`build.sbt`:
 ```scala
 import scala.sys.process._
 
-scalaVersion := "3.3.6"
+scalaVersion := "3.3.6" /* or your latest Scala version supported by Scala Native */
 enablePlugins(ScalaNativePlugin)
 
-val scbusVersion = "1.0.0"
+val scbusVersion = "1.0.0" /* Check the repo for the latest release */
 val release = s"https://github.com/JeysonFlores/scbus/releases/download/v$scbusVersion"
 
 libraryDependencies ++= Seq(
@@ -53,26 +49,15 @@ nativeConfig ~= { config =>
     .withLinkingOptions(config.linkingOptions ++ linkFlags.split("\\s+"))
 }
 ```
-
-### Publishing a release
-
-Push a new tag in the form `vMAJOR.MINOR.PATCH` on the commit to release. For example, use `git tag v1.0.0` followed by `git push origin v1.0.0`. The Release workflow uses the tag version for packaging, runs the complex types suite, and attaches the library JAR, sources JAR, and `SHA256SUMS` to a GitHub Release. Use a new version for each release.
-
-## ZIO handler diagnostics
-
-By default, scbus skips ZIO root registration for incoming D-Bus method and
-property handlers to reduce memory growth under load. To include active handlers
-in `Fiber.roots` and `Fiber.dumpAll` when your ZIO runtime tracks roots, enable
-diagnostics when creating the application.
-
+## Memory concerns & performance
+### ZIO handler diagnostics
+ZIO root registration causes huge memory usage during the execution of D-Bus methods and property handlers. In a production D-Bus daemon this ZIO feature is not necessary since active debugging is not something a user would do, because of this the default behaviour of this library is to skip the root registration. However, during app development and testing, being able to perform ZIO's `Fiber.dumpAll` might be useful. In order to activate this feature, you must pass the `allowZIODebug` flag to the `DBusApplication.scoped` invocation.  
 ```scala
 import scbus.DBusApplication
 
 val application = DBusApplication.scoped(allowZIODebug = true)
 ```
-
-`DBusApplication.scoped` keeps the default (`false`). The setting applies to
-all session and system connections opened by that application. Other applications
+The setting applies to all session and system connections opened by that application. Other applications
 and daemon fibers started by handlers retain their own ZIO tracking settings.
 If you extend `DBusApp`, use `override protected def allowZIODebug: Boolean = true`.
 
