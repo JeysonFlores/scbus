@@ -314,6 +314,8 @@ final class Connection private (
 
   private def replyError(event: Handle, error: Throwable): Unit =
     val (name, message) = error match
+      case failure: DecodingFailure =>
+        ("org.freedesktop.DBus.Error.InvalidArgs", failure.getMessage)
       case dbus: DBusException =>
         dbus.error match
           case DBusError.Remote(name, message) => (name, message)
@@ -689,7 +691,9 @@ final class Connection private (
     Names.interface(interface)
     Names.member(method)
     release(input.encode(value)) { body =>
-      release(callNative(address, interface, method, body))(output.decode)
+      DecodingFailure.expose(
+        release(callNative(address, interface, method, body))(output.decode)
+      )
     }
 
   private def callNative(
@@ -745,7 +749,11 @@ final class Connection private (
             throw DBusException(
               DBusError.Decoding("Expected a property variant")
             )
-          child(result, 0)(variant => child(variant, 0)(summon[Codec[A]].read))
+          DecodingFailure.expose(
+            child(result, 0)(variant =>
+              child(variant, 0)(summon[Codec[A]].read)
+            )
+          )
         }
     }
 
@@ -794,7 +802,7 @@ final class Connection private (
     Names.member(method)
     release(tuple(arguments.size)(i => arguments(i).encodeValue())) { body =>
       release(callNative(address, interface, method, body)) { reply =>
-        mapChildren(reply)(Variant.fromNative)
+        DecodingFailure.expose(mapChildren(reply)(Variant.fromNative))
       }
     }
 

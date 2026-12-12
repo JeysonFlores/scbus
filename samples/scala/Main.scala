@@ -5,7 +5,7 @@ import scala.concurrent.Promise
 import zio.{Duration, ZIO, ZIOAppDefault}
 
 object Main extends ZIOAppDefault:
-  private val name = WellKnownName.literal("org.example.Demo")
+  private val name = WellKnownName.literal("io.jeysonflores.linoidsync")
   private val path = ObjectPath.literal("/org/example/demo")
 
   def run = ZIO.scoped {
@@ -16,7 +16,7 @@ object Main extends ZIOAppDefault:
         case Some("server") =>
           ZIO.attemptBlocking {
             val bus = app.openSession()
-            bus.`export`[Demo](path, new DemoServer)
+            bus.`export`[LinoidSyncServiceIface](path, new LinoidSyncServiceServer)
             bus.claimName(name)
             println("scbus server ready")
           } *> ZIO.never

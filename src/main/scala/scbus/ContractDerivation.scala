@@ -5,16 +5,17 @@ import scala.quoted.*
 import zio.Task
 
 private object ContractDerivation:
-  def structCodec[A: Type](mirror: Expr[Mirror.ProductOf[A]])(using
+  def derivedCodec[A: Type](mirror: Expr[Mirror.Of[A]])(using
       Quotes
   ): Expr[Codec[A]] =
     import quotes.reflect.*
-    val product = TypeRepr.of[A]
+    val product = TypeRepr.of[A].dealias
+    if product.typeSymbol.flags.is(Flags.Enum) then return propertyCodec[A]
     if !product.typeSymbol.flags
         .is(Flags.Case) || product.typeSymbol.flags.is(Flags.Module)
     then
       report.errorAndAbort(
-        "D-Bus struct codecs can only be derived for case classes"
+        "D-Bus codecs can only be derived for case classes or simple enums"
       )
     val fields = product.typeSymbol.caseFields
     if fields.isEmpty then
@@ -33,7 +34,9 @@ private object ContractDerivation:
           '{ Codec.untyped($codec) }
     }
     val entries = Expr.ofSeq(codecs)
-    '{ Codec.struct($mirror, $entries.toVector) }
+    '{
+      Codec.struct($mirror.asInstanceOf[Mirror.ProductOf[A]], $entries.toVector)
+    }
 
   private def tupleElements(using quotes: Quotes)(
       tpe: quotes.reflect.TypeRepr
@@ -212,17 +215,17 @@ private object ContractDerivation:
         ) || cases.isEmpty || cases.exists(!_.isTerm)
       then
         report.errorAndAbort(
-          s"D-Bus enum property ${tpe.show} requires a basic enum with parameterless singleton cases"
+          s"D-Bus enum ${tpe.show} requires a basic enum with parameterless singleton cases"
         )
 
       val names = cases.map(value => snakeCase(value.name))
       if names.exists(name => !name.matches("[a-z0-9]+(_[a-z0-9]+)*")) then
         report.errorAndAbort(
-          s"D-Bus enum property ${tpe.show} has a case name that cannot be converted to snake_case"
+          s"D-Bus enum ${tpe.show} has a case name that cannot be converted to snake_case"
         )
       if names.distinct.size != names.size then
         report.errorAndAbort(
-          s"D-Bus enum property ${tpe.show} has duplicate snake_case case names"
+          s"D-Bus enum ${tpe.show} has duplicate snake_case case names"
         )
 
       val enumName = Expr(symbol.name)
@@ -261,17 +264,11 @@ private object ContractDerivation:
               Select.unique(Ref(symbol.companionModule), value.name)
             CaseDef(Literal(StringConstant(wire)), None, singleton)
           }
-          val invalid = '{
-            throw DBusException(
-              DBusError.Decoding(
-                "Unknown " + $enumName + " value '" + $name + "'"
-              )
-            )
-          }.asTerm
+          val invalid = '{ Codec.unknownEnum($enumName, $name) }.asTerm
           Match(name.asTerm, entries :+ CaseDef(Wildcard(), None, invalid))
       ).asExprOf[String => A]
 
-      '{ Codec.enumProperty[A]($encode, $decode) }
+      '{ Codec.simpleEnum[A]($encode, $decode) }
 
   def derive[A <: DBusInterface: Type](using
       quotes: Quotes

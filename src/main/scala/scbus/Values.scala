@@ -52,6 +52,22 @@ enum DBusError:
 final class DBusException(val error: DBusError)
     extends RuntimeException(error.toString)
 
+/** Expected wire errors need no stack trace during dispatch. Only capture
+  * managed values here, since native arguments may already be released when a
+  * reply or a log entry requests the message.
+  */
+private[scbus] final class DecodingFailure(message: => String)
+    extends RuntimeException(null, null, false, false):
+  private lazy val detail = message
+  override def getMessage(): String = detail
+
+private[scbus] object DecodingFailure:
+  inline def expose[A](inline decode: A): A =
+    try decode
+    catch
+      case failure: DecodingFailure =>
+        throw DBusException(DBusError.Decoding(failure.getMessage))
+
 enum PropertyChange[+A]:
   case Updated(value: A)
   case Invalidated
@@ -72,16 +88,17 @@ trait Codec[A]:
     NativeValue.checkType(value, signature)
     try decode(value)
     catch
-      case error: DBusException => throw error
+      case error: DecodingFailure => throw error
+      case error: DBusException   => throw error
       case scala.util.control.NonFatal(error) =>
-        throw DBusException(DBusError.Decoding(error.toString))
+        throw new DecodingFailure(error.toString)
 
 object Codec:
-  /** Derives a positional D-Bus struct in case-class field order. Each field
-    * must have a codec available at compile time.
+  /** Derive a positional struct for a case class, or a snake_case D-Bus string
+    * for a simple enum with parameterless singleton cases.
     */
-  inline def derived[A](using mirror: Mirror.ProductOf[A]): Codec[A] =
-    ${ ContractDerivation.structCodec[A]('mirror) }
+  inline def derived[A](using mirror: Mirror.Of[A]): Codec[A] =
+    ${ ContractDerivation.derivedCodec[A]('mirror) }
 
   private[scbus] def struct[A](
       mirror: Mirror.ProductOf[A],
@@ -115,7 +132,10 @@ object Codec:
     def decode(value: Handle): String =
       NativeValue.text(Native.g_variant_get_string(value, null))
 
-  private[scbus] def enumProperty[A](
+  private[scbus] def unknownEnum(enumName: String, value: String): Nothing =
+    throw new DecodingFailure(s"Unknown $enumName value '$value'")
+
+  private[scbus] def simpleEnum[A](
       nameOf: Int => String,
       parse: String => A
   ): Codec[A] =
@@ -368,7 +388,7 @@ final class Variant private (
     private val contents: Array[Byte]
 ):
   def as[A](using codec: Codec[A]): A =
-    NativeValue.release(encodeValue())(codec.read)
+    DecodingFailure.expose(NativeValue.release(encodeValue())(codec.read))
 
   private[scbus] def encodeValue(): Handle =
     if signature.value.contains('h') then
@@ -388,27 +408,22 @@ final class Variant private (
 
 object Variant:
   def apply[A](value: A)(using codec: Codec[A]): Variant =
-    NativeValue.release(codec.encode(value))(fromNative)
+    DecodingFailure.expose(NativeValue.release(codec.encode(value))(fromNative))
 
   private[scbus] def fromNative(value: Handle): Variant =
     val signature = Signature.literal(
       NativeValue.text(Native.g_variant_get_type_string(value))
     )
     if signature.value.contains('h') then
-      throw DBusException(
-        DBusError.Decoding("Unix file descriptor transfer is unavailable")
-      )
+      throw new DecodingFailure("Unix file descriptor transfer is unavailable")
     // Snapshot the serialized bytes while the borrowed variant is alive.
     val size = Native.g_variant_get_size(value)
     if size > Int.MaxValue.toUSize then
-      throw DBusException(
-        DBusError.Decoding("Variant exceeds the maximum array size")
-      )
+      throw new DecodingFailure("Variant exceeds the maximum array size")
     val contents = new Array[Byte](size.toInt)
     if contents.nonEmpty then
       val data = Native.g_variant_get_data(value)
-      if data == null then
-        throw DBusException(DBusError.Decoding("Missing variant data"))
+      if data == null then throw new DecodingFailure("Missing variant data")
       scala.scalanative.libc.string.memcpy(contents.at(0), data, size)
     new Variant(signature, contents)
 

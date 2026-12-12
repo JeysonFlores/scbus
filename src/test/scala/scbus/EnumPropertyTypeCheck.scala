@@ -5,6 +5,25 @@ import scala.compiletime.testing.typeChecks
 
 object EnumPropertyTypeCheck:
   inline def verify(): Unit =
+    inline if typeChecks("""
+      enum Payload derives Codec:
+        case Empty
+        case Data(value: Int)
+      summon[Codec[Payload]]
+    """) then error("An enum codec must reject parameterized cases")
+
+    inline if typeChecks("""
+      enum Collision derives Codec:
+        case HTTPServer, HttpServer
+      summon[Codec[Collision]]
+    """) then error("An enum codec must reject duplicate wire names")
+
+    inline if typeChecks("""
+      enum Custom(val id: Int) derives Codec:
+        case First extends Custom(1)
+      summon[Codec[Custom]]
+    """) then error("An enum codec must reject enum constructor parameters")
+
     inline if !typeChecks("""
       enum Basic:
         case HTTPServer, QuietOutput

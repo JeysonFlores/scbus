@@ -119,9 +119,8 @@ private[scbus] object NativeValue:
     while i < expected.length && sig(i) != 0 && sig(i).toChar == expected(i) do
       i += 1
     if i != expected.length || sig(i) != 0 then
-      throw DBusException(
-        DBusError.Decoding(s"Expected $expected, received ${text(sig)}")
-      )
+      val actual = text(sig)
+      throw new DecodingFailure(s"Expected $expected, received $actual")
 
   def cstring(value: String)(using Zone): CString =
     require(!value.contains('\u0000'), "D-Bus strings cannot contain NUL")

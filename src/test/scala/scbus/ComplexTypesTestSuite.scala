@@ -37,6 +37,32 @@ object ComplexTypesTestSuite:
       s"Round trip failed for $signature with value $value"
     )
 
+  private enum Mode derives Codec:
+    case HTTPServer, Bluetooth, USB
+
+  private def enumSignature(): Unit =
+    final case class Request(mode: Mode, alternatives: Vector[Mode])
+        derives Codec
+    assertSignature(
+      "(sas)",
+      Request(Mode.HTTPServer, Vector(Mode.USB, Mode.Bluetooth))
+    )
+    assert(Variant(Mode.HTTPServer).as[String] == "http_server")
+    assert(Variant("usb").as[Mode] == Mode.USB)
+    assertSignature("a{ss}", Map("device" -> Mode.Bluetooth))
+    try
+      Variant(Vector("usb", "USB")).as[Vector[Mode]]
+      assert(false, "Expected invalid enum spelling to fail")
+    catch
+      case e: DBusException =>
+        assert(e.error == DBusError.Decoding("Unknown Mode value 'USB'"))
+    try
+      Variant(42).as[Mode]
+      assert(false, "Expected non-string input to fail")
+    catch
+      case e: DBusException =>
+        assert(e.error == DBusError.Decoding("Expected s, received i"))
+
   private def byteSignature(): Unit =
     assertSignature("y", UInt8(0))
     assertSignature("y", UInt8(255))
@@ -277,6 +303,7 @@ object ComplexTypesTestSuite:
   def main(args: Array[String]): Unit =
     rejectsMissingElementCodec()
     rejectsEmptyStruct()
+    enumSignature()
     byteSignature()
     booleanSignature()
     int16Signature()
