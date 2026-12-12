@@ -4,14 +4,24 @@ import scala.collection.mutable
 import scala.scalanative.unsafe.*
 import scala.scalanative.unsigned.*
 import scala.util.control.NonFatal
-import zio.{Runtime, Scope, Unsafe, ZEnvironment, ZIO, ZIOAppDefault}
+import zio.{
+  Runtime,
+  RuntimeFlag,
+  RuntimeFlags,
+  Scope,
+  Unsafe,
+  ZEnvironment,
+  ZIO,
+  ZIOAppDefault
+}
 
 trait Registration extends AutoCloseable
 
 /** Opens connections that close with the application's ZIO scope. */
 final class DBusApplication private[scbus] (
     runtime: Runtime[Any],
-    scope: Scope
+    scope: Scope,
+    allowZIODebug: Boolean
 ):
   def openSession(): Connection = open(system = false)
   def openSystem(): Connection = open(system = true)
@@ -22,7 +32,8 @@ final class DBusApplication private[scbus] (
         .run(
           ZIO
             .acquireRelease(
-              ZIO.attempt(Connection.open(system, runtime, scope))
+              ZIO
+                .attempt(Connection.open(system, runtime, scope, allowZIODebug))
             )(connection => ZIO.attemptBlocking(connection.close()).ignore)
             .provideEnvironment(ZEnvironment(scope))
         )
@@ -30,19 +41,30 @@ final class DBusApplication private[scbus] (
     }
 
 object DBusApplication:
+  /** Open an application with low-overhead handler dispatch. */
   def scoped: ZIO[Scope, Nothing, DBusApplication] =
+    scoped(allowZIODebug = false)
+
+  /** Allow incoming method and property handlers on this application's
+    * connections to appear in ZIO fiber dumps when root tracking is enabled.
+    * Enabling this can increase heap usage under sustained traffic.
+    */
+  def scoped(allowZIODebug: Boolean): ZIO[Scope, Nothing, DBusApplication] =
     for
       runtime <- ZIO.runtime[Any]
       scope <- ZIO.scope
-    yield new DBusApplication(runtime, scope)
+    yield new DBusApplication(runtime, scope, allowZIODebug)
 
 trait DBusApp extends ZIOAppDefault:
+  /** Override to allow ZIO fiber dumps to include D-Bus handlers. */
+  protected def allowZIODebug: Boolean = false
+
   def start(app: DBusApplication): Unit
 
   final def run = ZIO.scoped {
-    DBusApplication.scoped.flatMap(app =>
-      ZIO.attemptBlocking(start(app)) *> ZIO.never
-    )
+    DBusApplication
+      .scoped(allowZIODebug)
+      .flatMap(app => ZIO.attemptBlocking(start(app)) *> ZIO.never)
   }
 
 private[scbus] object Connection:
@@ -57,7 +79,12 @@ private[scbus] object Connection:
     )
   )
 
-  def open(system: Boolean, runtime: Runtime[Any], scope: Scope): Connection =
+  def open(
+      system: Boolean,
+      runtime: Runtime[Any],
+      scope: Scope,
+      allowZIODebug: Boolean = false
+  ): Connection =
     val handle = Zone {
       val problem = stackalloc[CString]()
       !problem = null
@@ -66,14 +93,15 @@ private[scbus] object Connection:
         throw DBusException(DBusError.Transport(NativeValue.take(!problem)))
       result
     }
-    val connection = new Connection(handle, runtime, scope)
+    val connection = new Connection(handle, runtime, scope, allowZIODebug)
     connection.startPolling()
     connection
 
 final class Connection private (
     handle: Handle,
     runtime: Runtime[Any],
-    scope: Scope
+    scope: Scope,
+    allowZIODebug: Boolean
 ) extends AutoCloseable:
   import NativeValue.*
 
@@ -149,9 +177,31 @@ final class Connection private (
     if !open || Native.scbus_closed(handle) != 0 then
       throw DBusException(DBusError.Disconnected("The connection is closed"))
 
-  private def fork(effect: ZIO[Any, Nothing, Unit]): Unit =
+  private val hideDispatchRoots =
+    !allowZIODebug && RuntimeFlags.fiberRoots(runtime.runtimeFlags)
+
+  private lazy val untrackedRuntime = Runtime(
+    runtime.environment,
+    runtime.fiberRefs,
+    RuntimeFlags.disable(runtime.runtimeFlags)(RuntimeFlag.FiberRoots)
+  )
+
+  private def forkDispatch(effect: ZIO[Any, Nothing, Unit]): Unit =
+    if hideDispatchRoots then
+      // Skip root registration for both the launcher and the scoped child.
+      // Restore tracking inside the child for fibers started by user code.
+      fork(
+        effect.withRuntimeFlags(RuntimeFlags.enable(RuntimeFlag.FiberRoots)),
+        untrackedRuntime
+      )
+    else fork(effect)
+
+  private def fork(
+      effect: ZIO[Any, Nothing, Unit],
+      launcher: Runtime[Any] = runtime
+  ): Unit =
     Unsafe.unsafe { implicit unsafe =>
-      runtime.unsafe.fork(effect.forkIn(scope).unit)
+      launcher.unsafe.fork(effect.forkIn(scope).unit)
       ()
     }
 
@@ -208,7 +258,7 @@ final class Connection private (
             .foreach(_.offer(Native.scbus_event_body(event)))
         finally Native.scbus_event_free(event)
       else
-        fork(
+        forkDispatch(
           ZIO.scoped(
             ZIO
               .acquireRelease(ZIO.succeed(event))(value =>

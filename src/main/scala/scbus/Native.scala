@@ -38,7 +38,7 @@ private[scbus] object Native:
   def scbus_event_body(event: Handle): Handle = extern
   def scbus_reply(event: Handle, body: Handle): Unit = extern
   def scbus_error(event: Handle, name: CString, message: CString): Unit = extern
-  def scbus_call(
+  @blocking def scbus_call(
       bus: Handle,
       destination: CString,
       path: CString,
