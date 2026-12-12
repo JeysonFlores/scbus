@@ -165,34 +165,40 @@ final class Connection private (
     finally Native.scbus_unref(handle)
 
   private def startPolling(): Unit =
-    val poll = ZIO
-      .attemptBlockingCancelable(pollOnce())(ZIO.succeed {
-        gate.synchronized {
-          if open then Native.scbus_wake(handle)
-        }
-      })
-      .catchAll { error =>
-        ZIO.succeed(System.err.println(s"scbus: dispatch failed: $error"))
+    // One cancelable child for the lifetime of the poller. Forking on each
+    // iteration retains completed children in ZIO's Scala Native child set.
+    var cancelled = false
+
+    def pollLoop(): Unit =
+      val retained = gate.synchronized {
+        if open && !cancelled then
+          Native.scbus_ref(handle)
+          true
+        else false
       }
+      if retained then
+        try
+          while gate.synchronized(open && !cancelled) do
+            try pollOnce()
+            catch
+              case NonFatal(error) =>
+                System.err.println(s"scbus: dispatch failed: $error")
+        finally Native.scbus_unref(handle)
+
     fork(
-      (poll *> ZIO.succeed(gate.synchronized(open)))
-        .repeatUntil(isOpen => !isOpen)
-        .unit
+      ZIO
+        .attemptBlockingCancelable(pollLoop())(ZIO.succeed {
+          gate.synchronized {
+            // A wakeup alone would let the next iteration block again.
+            cancelled = true
+            if open then Native.scbus_wake(handle)
+          }
+        })
+        .orDie
     )
 
   private def pollOnce(): Unit =
-    // Release the gate before entering GLib's blocking wait so close can wake it.
-    val polling = gate.synchronized {
-      if open then
-        Native.scbus_ref(handle)
-        true
-      else false
-    }
-    val event =
-      if polling then
-        try Native.scbus_poll(handle)
-        finally Native.scbus_unref(handle)
-      else null
+    val event = Native.scbus_poll(handle)
     if event != null then
       val subscription = Native.scbus_event_subscription(event)
       if subscription != 0.toUInt then

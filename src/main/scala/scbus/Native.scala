@@ -27,7 +27,7 @@ private[scbus] object Native:
       member: CString
   ): CUnsignedInt = extern
   def scbus_unsubscribe(bus: Handle, id: CUnsignedInt): Unit = extern
-  def scbus_poll(bus: Handle): Handle = extern
+  @blocking def scbus_poll(bus: Handle): Handle = extern
   def scbus_wake(bus: Handle): Unit = extern
   def scbus_event_free(event: Handle): Unit = extern
   def scbus_event_subscription(event: Handle): CUnsignedInt = extern
