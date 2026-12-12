@@ -132,4 +132,16 @@ trait TodoService extends DBusInterface:
 
   @DBusMethod
   def getCompletedTasksPerUser(user: String): Vector[Task] /* DBus signature: a(ssu) */
-``` 
+```
+## Platform support
+### Linux
+If your OS has a D-Bus implementation compatible with GLib's library, this library should work as well since uses GLib under the hood.
+### OSX
+This library was originally drafted in a M1 machine, so although D-Bus is not an IPC protocol designed for OSX you can still use this library when installing the following brew packages:
+- `dbus`
+- `glib`
+- `glib-networking`
+- `gobject-instrospection`
+- `pkgconf`
+---
+It's important to note that the performance and memory usage of applications built using this library differ between Linux and OSX. Of course, this library is optimized specifically for Linux. 
