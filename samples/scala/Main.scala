@@ -29,19 +29,19 @@ object Main extends ZIOAppDefault:
             val address = ObjectAddress(name, path)
             val demo = demoProxy(bus, address, message, pong, showMultipleOfTen)
 
-            println(s"Ping returned ${demo.Ping("Scala ping")}")
+            println(s"Ping returned ${demo.ping("Scala ping")}")
             println(
-              s"PingWithSender returned ${demo.PingWithSender("Scala ping with sender")}"
+              s"PingWithSender returned ${demo.pingWithSender("Scala ping with sender")}"
             )
             if showMultipleOfTen then
-              val pingsUntilNextMultiple = 10 - Math.floorMod(demo.Counter, 10)
+              val pingsUntilNextMultiple = 10 - Math.floorMod(demo.counter, 10)
               (1 to pingsUntilNextMultiple).foreach { _ =>
-                demo.Ping("Scala ping toward the next multiple of ten")
+                demo.ping("Scala ping toward the next multiple of ten")
               }
-            println(s"PingWithSignal returned ${demo.PingWithSignal(message)}")
+            println(s"PingWithSignal returned ${demo.pingWithSignal(message)}")
             if args.contains("--counter") then
-              println(s"Counter: ${demo.Counter}")
-              println(s"Output mode: ${demo.OutputMode}")
+              println(s"Counter: ${demo.counter}")
+              println(s"Output mode: ${demo.outputMode}")
           } *> ZIO
             .fromFuture(_ => pong.future)
             .timeoutFail(new IllegalStateException("No Pong signal received"))(

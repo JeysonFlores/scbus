@@ -18,22 +18,22 @@ final case class MyStruct(
 @DBusInterfaceName("org.example.CustomStruct")
 trait CustomStruct extends DBusInterface:
   @DBusProperty(access = ReadOnly, emitsChanged = ChangePolicy.Silent)
-  def MyStructProperty: MyStruct
+  def myStructProperty: MyStruct
 
   @DBusMethod
-  def NewMyStruct(struct: MyStruct): Unit
+  def newMyStruct(struct: MyStruct): Unit
 
-  final val MyStructChanged =
+  final val myStructChanged =
     DBusSignal[Tuple1[MyStruct]](args = Array("struct"))
 
 final class CustomStructServer extends CustomStruct:
-  private var myStruct: MyStruct =
+  private var _myStructProperty: MyStruct =
     MyStruct(0, "", false, 0L, NestedStruct(Map.empty, Vector.empty))
 
-  def MyStructProperty: MyStruct = synchronized { myStruct }
+  def myStructProperty: MyStruct = synchronized { _myStructProperty }
 
-  def NewMyStruct(struct: MyStruct): Unit =
+  def newMyStruct(struct: MyStruct): Unit =
     synchronized {
-      myStruct = struct
-      MyStructChanged.emit(struct)
+      _myStructProperty = struct
+      myStructChanged.emit(struct)
     }

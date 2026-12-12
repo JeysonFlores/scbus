@@ -4,5 +4,5 @@ format:
 compile-release:
 	exec sbt -batch "Test / compile" nativeLinkReleaseFast
 
-doc:
+docs:
 	exec sbt -batch doc

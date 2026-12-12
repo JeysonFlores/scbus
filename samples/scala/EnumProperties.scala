@@ -8,15 +8,15 @@ enum MyCustomEnum:
 @DBusInterfaceName("org.example.EnumProperties")
 trait EnumProperties extends DBusInterface:
   @DBusProperty(access = ReadWrite, emitsChanged = ChangePolicy.Silent)
-  def MyEnumProperty: MyCustomEnum
+  def myEnumProperty: MyCustomEnum
 
   @DBusProperty(access = ReadWrite, emitsChanged = ChangePolicy.Silent)
-  def MyEnumProperty_=(mode: MyCustomEnum): Unit
+  def myEnumProperty_=(mode: MyCustomEnum): Unit
 
 final class EnumPropertiesServer extends EnumProperties:
-  private var myEnumProperty: MyCustomEnum = MyCustomEnum.Foo
+  private var _myEnumProperty: MyCustomEnum = MyCustomEnum.Foo
 
-  def MyEnumProperty: MyCustomEnum = myEnumProperty
+  def myEnumProperty: MyCustomEnum = _myEnumProperty
 
-  def MyEnumProperty_=(mode: MyCustomEnum): Unit =
-    myEnumProperty = mode
+  def myEnumProperty_=(mode: MyCustomEnum): Unit =
+    _myEnumProperty = mode

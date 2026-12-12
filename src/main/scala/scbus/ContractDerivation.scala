@@ -87,6 +87,12 @@ private object ContractDerivation:
       case _ =>
         report.errorAndAbort("Expected an annotation with arguments", term.pos)
 
+  private def snakeCase(name: String): String =
+    name
+      .replaceAll("([A-Z]+)([A-Z][a-z])", "$1_$2")
+      .replaceAll("([a-z0-9])([A-Z])", "$1_$2")
+      .toLowerCase(java.util.Locale.ROOT)
+
   private def wireName(using quotes: Quotes)(
       annotation: quotes.reflect.Term,
       default: Option[String] = None
@@ -123,7 +129,8 @@ private object ContractDerivation:
       case Refinement(parent, _, _) => nameIn(parent)
       case _                        => None
     checkedSignalName(
-      nameIn(service.memberType(field).widenTermRefByName).getOrElse(field.name)
+      nameIn(service.memberType(field).widenTermRefByName)
+        .getOrElse(snakeCase(field.name))
     )
 
   def makeSignal[Args <: Tuple: Type](
@@ -208,12 +215,7 @@ private object ContractDerivation:
           s"D-Bus enum property ${tpe.show} requires a basic enum with parameterless singleton cases"
         )
 
-      val names = cases.map { value =>
-        value.name
-          .replaceAll("([A-Z]+)([A-Z][a-z])", "$1_$2")
-          .replaceAll("([a-z0-9])([A-Z])", "$1_$2")
-          .toLowerCase(java.util.Locale.ROOT)
-      }
+      val names = cases.map(value => snakeCase(value.name))
       if names.exists(name => !name.matches("[a-z0-9]+(_[a-z0-9]+)*")) then
         report.errorAndAbort(
           s"D-Bus enum property ${tpe.show} has a case name that cannot be converted to snake_case"
@@ -348,7 +350,7 @@ private object ContractDerivation:
 
     def method(member: Symbol, marker: Term): Expr[Method[A]] =
       val (parameters, result, parens) = signature(member)
-      val name = Expr(wireName(marker, Some(member.name)))
+      val name = Expr(wireName(marker, Some(snakeCase(member.name))))
       // The transport supplies the sender, and the generated call inserts it at the declared position.
       val senderIndex = parameters.indexWhere(_._2 =:= TypeRepr.of[UniqueName])
       val wire = parameters.filterNot(_._2 =:= TypeRepr.of[UniqueName])
@@ -356,7 +358,8 @@ private object ContractDerivation:
         report.errorAndAbort(
           s"${member.name} can have at most one UniqueName argument"
         )
-      val names = Expr.ofList(wire.map(parameter => Expr(parameter._1)))
+      val names =
+        Expr.ofList(wire.map(parameter => Expr(snakeCase(parameter._1))))
       val codecs = Expr.ofSeq(wire.map(parameter => codec(parameter._2)))
       val inputs = '{ Arguments.fields($codecs.toVector) }
       def withSender[R: Type](
@@ -534,12 +537,12 @@ private object ContractDerivation:
     val properties = members
       .flatMap(member => annotation[DBusProperty](member).map(member -> _))
       .groupBy { (member, marker) =>
-        wireName(marker, Some(propertyName(member.name)))
+        wireName(marker, Some(snakeCase(propertyName(member.name))))
       }
       .toList
       .sortBy(_._1)
     val names = methods.map { (member, marker) =>
-      wireName(marker, Some(member.name))
+      wireName(marker, Some(snakeCase(member.name)))
     }
     if names.distinct.size != names.size then
       report.errorAndAbort("Duplicate D-Bus method names")
@@ -622,7 +625,7 @@ private object ContractDerivation:
           case _          => result
         (
           member.name,
-          wireName(annotation, Some(member.name)),
+          wireName(annotation, Some(snakeCase(member.name))),
           parameters.filterNot(_._2 =:= TypeRepr.of[UniqueName]),
           output
         )
@@ -631,9 +634,11 @@ private object ContractDerivation:
     val properties = contract.declaredMethods.flatMap { member =>
       marker[DBusProperty](member).map { annotation =>
         val (parameters, result) = signature(member)
+        val accessor = propertyName(member.name)
         (
           member.name,
-          wireName(annotation, Some(propertyName(member.name))),
+          wireName(annotation, Some(snakeCase(accessor))),
+          wireName(annotation, Some(accessor)),
           parameters,
           result
         )
@@ -671,11 +676,11 @@ private object ContractDerivation:
           TypeRepr.of[Unit]
         )
       )
-    } ++ properties.flatMap { (name, wire, parameters, output) =>
+    } ++ properties.flatMap { (name, _, accessor, parameters, output) =>
       if parameters.isEmpty then
         List(
           name -> output,
-          s"Get${wire}Async" -> methodType(
+          s"Get${accessor}Async" -> methodType(
             List("reply" -> replyType(output)),
             TypeRepr.of[Unit]
           )
@@ -683,7 +688,7 @@ private object ContractDerivation:
       else
         List(
           name -> methodType(parameters, TypeRepr.of[Unit]),
-          s"Set${wire}Async" -> methodType(
+          s"Set${accessor}Async" -> methodType(
             parameters :+ ("reply" -> replyType(TypeRepr.of[Unit])),
             TypeRepr.of[Unit]
           )
@@ -726,7 +731,7 @@ private object ContractDerivation:
             proxy.async(proxy.call(method, args.dropRight(1)), args.last)
           List(${ Expr(name) } -> sync, ${ Expr(s"${name}Async") } -> async)
         }
-      } ++ properties.map { (name, wire, parameters, _) =>
+      } ++ properties.map { (name, wire, accessor, parameters, _) =>
         if parameters.isEmpty then
           '{
             val property =
@@ -736,7 +741,7 @@ private object ContractDerivation:
               (proxy, args) => proxy.async(proxy.get(property), args.head)
             List(
               ${ Expr(name) } -> sync,
-              ${ Expr(s"Get${wire}Async") } -> async
+              ${ Expr(s"Get${accessor}Async") } -> async
             )
           }
         else
@@ -749,7 +754,7 @@ private object ContractDerivation:
               proxy.async(proxy.set(property, args.head), args.last)
             List(
               ${ Expr(name) } -> sync,
-              ${ Expr(s"Set${wire}Async") } -> async
+              ${ Expr(s"Set${accessor}Async") } -> async
             )
           }
       }

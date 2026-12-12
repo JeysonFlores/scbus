@@ -9,68 +9,68 @@ enum DemoOutputMode:
 @DBusInterfaceName("org.example.Demo")
 trait Demo extends DBusInterface:
   @DBusProperty(access = ReadOnly, emitsChanged = ChangePolicy.Silent)
-  def Counter: Int
+  def counter: Int
 
   @DBusProperty(access = ReadWrite, emitsChanged = ChangePolicy.Silent)
-  def OutputMode: DemoOutputMode
+  def outputMode: DemoOutputMode
 
   @DBusProperty(access = ReadWrite, emitsChanged = ChangePolicy.Silent)
-  def OutputMode_=(mode: DemoOutputMode): Unit
+  def outputMode_=(mode: DemoOutputMode): Unit
 
   @DBusMethod
-  def Ping(msg: String): Int
+  def ping(msg: String): Int
 
   @DBusMethod
-  def PingWithSender(msg: String, sender: UniqueName): Int
+  def pingWithSender(messageText: String, sender: UniqueName): Int
 
   @DBusMethod
-  def PingWithSignal(msg: String): Int
+  def pingWithSignal(msg: String): Int
 
   @DBusMethod
-  def PingError(): Unit
+  def pingError(): Unit
 
-  final val Pong = DBusSignal[(Int, String)](args = Array("count", "msg"))
-  final val CounterMilestone = DBusSignal[Tuple1[Int]](
+  final val pong = DBusSignal[(Int, String)](args = Array("count", "msg"))
+  final val counterMilestone = DBusSignal[Tuple1[Int]](
     args = Array("count"),
-    name = Some("CounterMultipleOfTen")
+    name = Some("counter_multiple_of_ten")
   )
 
 final class DemoServer extends Demo:
-  private var counter = 0
-  @volatile private var outputMode = DemoOutputMode.NormalOutput
+  private var _counter = 0
+  @volatile private var _outputMode = DemoOutputMode.NormalOutput
 
-  def Counter: Int = synchronized { counter }
+  def counter: Int = synchronized { _counter }
 
-  def OutputMode: DemoOutputMode = outputMode
+  def outputMode: DemoOutputMode = _outputMode
 
-  def OutputMode_=(mode: DemoOutputMode): Unit =
-    outputMode = mode
+  def outputMode_=(mode: DemoOutputMode): Unit =
+    _outputMode = mode
 
   private def log(message: => String): Unit =
     if outputMode == DemoOutputMode.NormalOutput then println(message)
 
   private def nextCount(): Int = synchronized {
-    val previous = counter
-    counter += 1
-    if counter % 10 == 0 then CounterMilestone.emit(counter)
+    val previous = _counter
+    _counter += 1
+    if _counter % 10 == 0 then counterMilestone.emit(_counter)
     previous
   }
 
-  def Ping(msg: String): Int =
+  def ping(msg: String): Int =
     log(msg)
     nextCount()
 
-  def PingWithSender(msg: String, sender: UniqueName): Int =
-    log(s"$msg, from: ${sender.value}")
+  def pingWithSender(messageText: String, sender: UniqueName): Int =
+    log(s"$messageText, from: ${sender.value}")
     nextCount()
 
-  def PingWithSignal(msg: String): Int =
+  def pingWithSignal(msg: String): Int =
     log(msg)
     val count = nextCount()
-    Pong.emit(count, msg)
+    pong.emit(count, msg)
     count
 
-  def PingError(): Unit =
+  def pingError(): Unit =
     throw DBusException(
       DBusError.Remote("org.example.DemoError.SomeError", "There was an error!")
     )
@@ -79,30 +79,30 @@ def demoProxy(
     bus: Connection,
     address: ObjectAddress,
     expectedPong: String,
-    pong: Promise[(Int, String)],
+    pongResult: Promise[(Int, String)],
     showMultipleOfTen: Boolean
 ) =
   object callbacks:
-    def Pong(count: Int, msg: String): Unit =
+    def pong(count: Int, msg: String): Unit =
       if msg == expectedPong then
-        val _ = pong.trySuccess((count, msg))
+        val _ = pongResult.trySuccess((count, msg))
 
-    def CounterMilestone(count: Int): Unit =
+    def counterMilestone(count: Int): Unit =
       println(s"Counter reached $count")
 
   val demo = bus.buildProxy[Demo](address) { on =>
-    on.Pong(callbacks.Pong)
-    if showMultipleOfTen then on.CounterMilestone(callbacks.CounterMilestone)
+    on.pong(callbacks.pong)
+    if showMultipleOfTen then on.counterMilestone(callbacks.counterMilestone)
   }
 
   /*
   val demo = bus.buildProxy[Demo](address) { on =>
-    on.Pong { (count, msg) =>
+    on.pong { (count, msg) =>
       if msg == expectedPong then
-        val _ = pong.trySuccess((count, msg))
+        val _ = pongResult.trySuccess((count, msg))
     }
     if showMultipleOfTen then
-      on.CounterMilestone { count =>
+      on.counterMilestone { count =>
         println(s"Counter reached $count")
       }
   }

@@ -144,8 +144,8 @@ trait DBusInterface:
   protected final def emit[A](name: String, payload: A): Unit =
     binding.emit(name, payload)
 
-  /** Declares a signal on a concrete final field. By default the field name
-    * becomes the wire name. `args` provides names for introspection in tuple
+  /** Declares a signal on a concrete final field. The default wire name is the
+    * field name in snake_case. `args` provides names for introspection in tuple
     * order.
     */
   protected final transparent inline def DBusSignal[Args <: Tuple](
