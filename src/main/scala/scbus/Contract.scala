@@ -4,7 +4,10 @@ import scala.annotation.StaticAnnotation
 import zio.{Task, ZIO}
 
 final class DBusInterfaceName(val name: String) extends StaticAnnotation
-final class DBusMethod(val name: String = "") extends StaticAnnotation
+
+/** Marks a D-Bus method. Set `out` to name its result in introspection XML. */
+final class DBusMethod(val name: String = "", val out: String = "")
+    extends StaticAnnotation
 final class DBusProperty(
     val name: String = "",
     val access: PropertyAccess,
@@ -186,6 +189,7 @@ final class Method[A <: DBusInterface] private[scbus] (
     private[scbus] val input: Arguments[?],
     private[scbus] val output: Arguments[?],
     private[scbus] val argumentNames: List[String],
+    private[scbus] val outputName: Option[String],
     private[scbus] val invoke: (A, UniqueName, Handle) => Task[Handle]
 )
 
@@ -194,9 +198,10 @@ object Method:
       name: String,
       input: Arguments[In],
       output: Arguments[Out],
-      argumentNames: List[String] = Nil
+      argumentNames: List[String] = Nil,
+      out: String = ""
   )(run: (A, In) => Out): Method[A] =
-    async(name, input, output, argumentNames)((service, args) =>
+    async(name, input, output, argumentNames, out)((service, args) =>
       ZIO.attempt(run(service, args))
     )
 
@@ -204,9 +209,10 @@ object Method:
       name: String,
       input: Arguments[In],
       output: Arguments[Out],
-      argumentNames: List[String] = Nil
+      argumentNames: List[String] = Nil,
+      out: String = ""
   )(run: (A, In) => Task[Out]): Method[A] =
-    withSender(name, input, output, argumentNames)((service, _, args) =>
+    withSender(name, input, output, argumentNames, out)((service, _, args) =>
       run(service, args)
     )
 
@@ -214,7 +220,8 @@ object Method:
       name: String,
       input: Arguments[In],
       output: Arguments[Out],
-      argumentNames: List[String]
+      argumentNames: List[String],
+      out: String = ""
   )(run: (A, UniqueName, In) => Task[Out]): Method[A] =
     Names.member(name)
     require(
@@ -222,11 +229,20 @@ object Method:
       s"Wrong argument names for $name"
     )
     argumentNames.foreach(Names.member)
+    val outputName = Option.when(out.nonEmpty)(out)
+    outputName.foreach { value =>
+      require(
+        output.codecs.size == 1,
+        s"A named result requires exactly one output argument for $name"
+      )
+      Names.member(value)
+    }
     new Method(
       name,
       input,
       output,
       argumentNames,
+      outputName,
       (service, sender, body) =>
         ZIO
           .attempt(input.decode(body))
@@ -333,7 +349,7 @@ final class InterfaceDef[A <: DBusInterface](
           method.input,
           method.argumentNames,
           "in"
-        )}${args(method.output, Nil, "out")}</method>"""
+        )}${args(method.output, method.outputName.toList, "out")}</method>"""
     }.mkString
     val propertyXml = properties.map { property =>
       s"""<property name="${property.name}" type="${property.codec.signature}" access="${property.access.wire}"><annotation name="org.freedesktop.DBus.Property.EmitsChangedSignal" value="${property.changePolicy.wire}"/></property>"""

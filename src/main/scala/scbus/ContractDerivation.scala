@@ -351,6 +351,34 @@ private object ContractDerivation:
     def method(member: Symbol, marker: Term): Expr[Method[A]] =
       val (parameters, result, parens) = signature(member)
       val name = Expr(wireName(marker, Some(snakeCase(member.name))))
+      val outName = annotationArguments(marker).lift(1) match
+        case None => ""
+        case Some(Literal(StringConstant(value))) =>
+          if value.nonEmpty && (value.length > 255 || !value.matches(
+              "[A-Za-z_][A-Za-z0-9_]*"
+            ))
+          then
+            report.errorAndAbort(
+              s"Invalid D-Bus output argument name: $value",
+              marker.pos
+            )
+          value
+        case Some(value) if value.symbol.name.contains("$default$") => ""
+        case Some(value) =>
+          report.errorAndAbort(
+            "Expected a literal D-Bus output argument name",
+            value.pos
+          )
+      val out = Expr(outName)
+
+      def outputArguments[R: Type]: Expr[Arguments[R]] =
+        if outName.nonEmpty && (TypeRepr.of[R] =:= TypeRepr.of[Unit]) then
+          report.errorAndAbort(
+            s"${member.name} has no D-Bus output argument to name",
+            marker.pos
+          )
+        resultArguments[R]
+
       // The transport supplies the sender, and the generated call inserts it at the declared position.
       val senderIndex = parameters.indexWhere(_._2 =:= TypeRepr.of[UniqueName])
       val wire = parameters.filterNot(_._2 =:= TypeRepr.of[UniqueName])
@@ -373,10 +401,16 @@ private object ContractDerivation:
       result.asType match
         case '[Task[r]] =>
           val call = invoke[Task[r]](member, parameters, parens)
-          val output = resultArguments[r]
+          val output = outputArguments[r]
           if senderIndex < 0 then
             '{
-              Method.async[A, Vector[Any], r]($name, $inputs, $output, $names)(
+              Method.async[A, Vector[Any], r](
+                $name,
+                $inputs,
+                $output,
+                $names,
+                $out
+              )(
                 $call
               )
             }
@@ -387,15 +421,22 @@ private object ContractDerivation:
                 $name,
                 $inputs,
                 $output,
-                $names
+                $names,
+                $out
               )($contextual)
             }
         case '[r] =>
           val call = invoke[r](member, parameters, parens)
-          val output = resultArguments[r]
+          val output = outputArguments[r]
           if senderIndex < 0 then
             '{
-              Method.sync[A, Vector[Any], r]($name, $inputs, $output, $names)(
+              Method.sync[A, Vector[Any], r](
+                $name,
+                $inputs,
+                $output,
+                $names,
+                $out
+              )(
                 $call
               )
             }
@@ -406,7 +447,8 @@ private object ContractDerivation:
                 $name,
                 $inputs,
                 $output,
-                $names
+                $names,
+                $out
               )((service, sender, args) =>
                 zio.ZIO.attempt($contextual(service, sender, args))
               )

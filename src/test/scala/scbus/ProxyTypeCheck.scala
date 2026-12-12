@@ -5,7 +5,7 @@ import scala.compiletime.testing.typeChecks
 
 @DBusInterfaceName("org.example.MemberNames")
 trait MemberNames extends DBusInterface:
-  @DBusMethod("LegacyPing")
+  @DBusMethod(out = "previous_count", name = "LegacyPing")
   def Ping(): Int
 
   @DBusProperty(access = ReadWrite)
@@ -52,6 +52,20 @@ object ProxyTypeCheck:
       InterfaceDef.derived[DuplicateMethods]()
     """) then
       error("Method names that collide after snake_case conversion should fail")
+
+    inline if typeChecks("""
+      @DBusInterfaceName("org.example.InvalidOutputName")
+      trait InvalidOutputName extends DBusInterface:
+        @DBusMethod(out = "invalid-name") def count(): Int
+      InterfaceDef.derived[InvalidOutputName]()
+    """) then error("Invalid D-Bus output argument names should fail")
+
+    inline if typeChecks("""
+      @DBusInterfaceName("org.example.VoidOutputName")
+      trait VoidOutputName extends DBusInterface:
+        @DBusMethod(out = "result") def clear(): zio.Task[Unit]
+      InterfaceDef.derived[VoidOutputName]()
+    """) then error("Methods with no output arguments cannot name their output")
 
     inline if typeChecks("""
       import scbus.*

@@ -20,7 +20,7 @@ trait Demo extends DBusInterface:
   @DBusMethod
   def ping(msg: String): Int
 
-  @DBusMethod
+  @DBusMethod(out = "reply_count")
   def pingWithSender(messageText: String, sender: UniqueName): Int
 
   @DBusMethod
