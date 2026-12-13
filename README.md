@@ -133,6 +133,61 @@ trait TodoService extends DBusInterface:
   @DBusMethod
   def getCompletedTasksPerUser(user: String): Vector[Task] /* DBus signature: a(ssu) */
 ```
+### Client & Server
+Once an interface is defined as a Trait, its declaration can be used to define a client or server.
+```scala
+@DBusInterfaceName("com.example.Foo")
+trait Foo extends DBusInterface:
+  @DBusProperty(access = PropertyAccess.ReadWrite, emitsChanged = ChangePolicy.Value)
+  def counter: Int
+
+  @DBusMethod
+  def sendMsg(msg: String): Unit
+
+  final val msgReceived = DBusSignal[Tuple1[String]](args = Array("msg"))
+```
+#### Server
+For the server you need to create a class that implements the trait and override the methods, as well as define the getter/setter behaviour of your properties.
+```scala
+final class FooService extends Foo:
+  private var _counter = 0
+
+  def counter: Int = synchronized { _counter }
+
+  def sendMsg(msg: String): Unit =
+    println(msg)
+    this.msgReceived.emit(msg) /* emit signal to clients */
+```
+Finally, you just need to create a class for your application that extends `DBusApp`, and in the `start` method override, open the session and register the interface with the server behaviour.
+```scala
+object MyFooApplication extends DBusApp:
+  def start(app: DBusApplication): Unit =
+    val bus = app.openSession()
+    bus.`export`[Foo](ObjectPath.literal("/com/example/foo"), new FooService)
+    bus.claimName(WellKnownName.literal("com.example.Foo"))
+    println("Foo server ready")
+```
+#### Client
+```scala
+object MyFooClientApplication extends ZIOAppDefault:
+  def run = ZIO.scoped {
+    DBusApplication.scoped.flatMap { app =>
+      ZIO.attemptBlocking {
+        val bus = app.openSession()
+        val address = ObjectAddress(Foo.name, Foo.path)
+        val proxy = bus.buildProxy[Foo](address) { on =>
+          on.msgReceived { msg =>
+            println(msg)
+          }
+        }
+        try
+          proxy.sendMsg("hello world!")
+          println(proxy.counter)
+        finally proxy.close()
+      }
+    }
+  }
+```
 ## Platform support
 ### Linux
 This library uses GLib under the hood, this means that even if you're using a non-systemd distro like Void or Alpine, this library will still work.
