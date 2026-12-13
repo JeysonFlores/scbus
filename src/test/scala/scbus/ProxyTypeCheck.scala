@@ -8,16 +8,16 @@ trait MemberNames extends DBusInterface:
   @DBusMethod(out = "previous_count", name = "LegacyPing")
   def Ping(): Int
 
-  @DBusProperty(access = ReadWrite)
+  @DBusProperty(access = PropertyAccess.ReadWrite)
   def Count: Int
 
-  @DBusProperty(access = ReadWrite)
+  @DBusProperty(access = PropertyAccess.ReadWrite)
   def Count_=(value: Int): Unit
 
 object ProxyTypeCheck:
   inline def verify(): Unit =
     inline if !typeChecks("""
-      import scbus.*
+      import scbus.{Connection, ObjectAddress, buildProxy}
       val bus = Option.empty[Connection].get
       val address = Option.empty[ObjectAddress].get
       val demo = bus.buildProxy[scbus.example.Demo](address) { on =>
@@ -31,7 +31,7 @@ object ProxyTypeCheck:
       )
 
     inline if !typeChecks("""
-      import scbus.*
+      import scbus.{Connection, ObjectAddress, Reply, buildProxy}
       val bus = Option.empty[Connection].get
       val address = Option.empty[ObjectAddress].get
       val proxy = bus.buildProxy[MemberNames](address)()
@@ -68,7 +68,7 @@ object ProxyTypeCheck:
     """) then error("Methods with no output arguments cannot name their output")
 
     inline if typeChecks("""
-      import scbus.*
+      import scbus.{Connection, ObjectAddress, buildProxy}
       val bus = Option.empty[Connection].get
       val address = Option.empty[ObjectAddress].get
       bus.buildProxy[scbus.example.Demo](address) { on =>
@@ -77,4 +77,4 @@ object ProxyTypeCheck:
     """) then
       error("Signal callbacks with reversed types should fail to compile")
 
-  verify()
+  this.verify()

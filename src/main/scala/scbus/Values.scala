@@ -1,8 +1,8 @@
 package scbus
 
 import scala.deriving.Mirror
-import scala.scalanative.unsafe.*
-import scala.scalanative.unsigned.*
+import scala.scalanative.unsafe.{UnsafeRichArray, Zone}
+import scala.scalanative.unsigned.{UnsignedRichInt, UnsignedRichLong}
 
 final case class ObjectPath private (value: String)
 object ObjectPath:
@@ -59,7 +59,7 @@ final class DBusException(val error: DBusError)
 private[scbus] final class DecodingFailure(message: => String)
     extends RuntimeException(null, null, false, false):
   private lazy val detail = message
-  override def getMessage(): String = detail
+  override def getMessage(): String = this.detail
 
 private[scbus] object DecodingFailure:
   inline def expose[A](inline decode: A): A =
@@ -85,8 +85,8 @@ trait Codec[A]:
   private[scbus] def decode(value: Handle): A
 
   private[scbus] final def read(value: Handle): A =
-    NativeValue.checkType(value, signature)
-    try decode(value)
+    NativeValue.checkType(value, this.signature)
+    try this.decode(value)
     catch
       case error: DecodingFailure => throw error
       case error: DBusException   => throw error
@@ -143,26 +143,34 @@ object Codec:
       private val strings = summon[Codec[String]]
       val signature = "s"
       def encode(value: A): Handle =
-        strings.encode(nameOf(value.asInstanceOf[scala.reflect.Enum].ordinal))
-      def decode(value: Handle): A = parse(strings.decode(value))
+        this.strings.encode(
+          nameOf(value.asInstanceOf[scala.reflect.Enum].ordinal)
+        )
+      def decode(value: Handle): A = parse(this.strings.decode(value))
 
-  given Codec[Boolean] = scalar[Boolean]("b")(value =>
+  given Codec[Boolean] = this.scalar[Boolean]("b")(value =>
     Native.g_variant_new_boolean(if value then 1 else 0)
   )(value => Native.g_variant_get_boolean(value) != 0)
   given Codec[Short] =
-    scalar[Short]("n")(Native.g_variant_new_int16)(Native.g_variant_get_int16)
+    this.scalar[Short]("n")(Native.g_variant_new_int16)(
+      Native.g_variant_get_int16
+    )
   given Codec[Int] =
-    scalar[Int]("i")(Native.g_variant_new_int32)(Native.g_variant_get_int32)
+    this.scalar[Int]("i")(Native.g_variant_new_int32)(
+      Native.g_variant_get_int32
+    )
   given Codec[Long] =
-    scalar[Long]("x")(Native.g_variant_new_int64)(Native.g_variant_get_int64)
-  given Codec[Double] = scalar[Double]("d")(Native.g_variant_new_double)(
+    this.scalar[Long]("x")(Native.g_variant_new_int64)(
+      Native.g_variant_get_int64
+    )
+  given Codec[Double] = this.scalar[Double]("d")(Native.g_variant_new_double)(
     Native.g_variant_get_double
   )
 
   given Codec[ObjectPath] with
     val signature = "o"
     def encode(value: ObjectPath): Handle =
-      NativeValue.parse(signature, s"'${value.value}'")
+      NativeValue.parse(this.signature, s"'${value.value}'")
     def decode(value: Handle): ObjectPath =
       ObjectPath.literal(
         NativeValue.text(Native.g_variant_get_string(value, null))
@@ -171,51 +179,52 @@ object Codec:
   given Codec[Signature] with
     val signature = "g"
     def encode(value: Signature): Handle =
-      NativeValue.parse(signature, s"'${value.value}'")
+      NativeValue.parse(this.signature, s"'${value.value}'")
     def decode(value: Handle): Signature =
       Signature.literal(
         NativeValue.text(Native.g_variant_get_string(value, null))
       )
 
   given [A](using item: Codec[A]): Codec[Vector[A]] with
-    val signature = "a" + item.signature
+    val signature = "a" + this.item.signature
     def encode(values: Vector[A]): Handle =
-      NativeValue.build(signature) { builder =>
+      NativeValue.build(this.signature) { builder =>
         values.foreach { value =>
-          NativeValue.release(item.encode(value)) { encoded =>
+          NativeValue.release(this.item.encode(value)) { encoded =>
             Native.g_variant_builder_add_value(builder, encoded)
           }
         }
       }
     def decode(value: Handle): Vector[A] =
-      NativeValue.mapChildren(value)(item.read)
+      NativeValue.mapChildren(value)(this.item.read)
 
   given [A, B](using first: Codec[A], second: Codec[B]): Codec[(A, B)] with
-    val signature = s"(${first.signature}${second.signature})"
+    val signature = s"(${this.first.signature}${this.second.signature})"
     def encode(value: (A, B)): Handle =
       NativeValue.tuple(2)(index =>
-        if index == 0 then first.encode(value._1) else second.encode(value._2)
+        if index == 0 then this.first.encode(value._1)
+        else this.second.encode(value._2)
       )
     def decode(value: Handle): (A, B) =
       (
-        NativeValue.child(value, 0)(first.read),
-        NativeValue.child(value, 1)(second.read)
+        NativeValue.child(value, 0)(this.first.read),
+        NativeValue.child(value, 1)(this.second.read)
       )
 
   given [K, V](using key: Codec[K], item: Codec[V]): Codec[Map[K, V]] with
     val signature =
       require(
-        key.signature.length == 1 && Signature.basic.contains(
-          key.signature.head
+        this.key.signature.length == 1 && Signature.basic.contains(
+          this.key.signature.head
         ),
-        s"Invalid dictionary key signature: ${key.signature}"
+        s"Invalid dictionary key signature: ${this.key.signature}"
       )
-      s"a{${key.signature}${item.signature}}"
+      s"a{${this.key.signature}${this.item.signature}}"
     def encode(values: Map[K, V]): Handle =
-      NativeValue.build(signature) { builder =>
+      NativeValue.build(this.signature) { builder =>
         values.foreach { (k, v) =>
-          NativeValue.release(key.encode(k)) { encodedKey =>
-            NativeValue.release(item.encode(v)) { encodedValue =>
+          NativeValue.release(this.key.encode(k)) { encodedKey =>
+            NativeValue.release(this.item.encode(v)) { encodedValue =>
               // The builder sinks the floating dictionary entry.
               Native.g_variant_builder_add_value(
                 builder,
@@ -231,8 +240,8 @@ object Codec:
       var index = 0
       while index < size do
         NativeValue.child(value, index) { entry =>
-          result += NativeValue.child(entry, 0)(key.read) ->
-            NativeValue.child(entry, 1)(item.read)
+          result += NativeValue.child(entry, 0)(this.key.read) ->
+            NativeValue.child(entry, 1)(this.item.read)
         }
         index += 1
       result.result()
@@ -248,22 +257,22 @@ final class Arguments[A] private[scbus] (
     private[scbus] val unpack: A => Vector[Any],
     private[scbus] val pack: Vector[Any] => A
 ):
-  private lazy val fieldsSignature = codecs.map(_.signature).mkString
-  def signature: String = fieldsSignature
-  private lazy val expected = s"($signature)"
+  private lazy val fieldsSignature = this.codecs.map(_.signature).mkString
+  def signature: String = this.fieldsSignature
+  private lazy val expected = s"(${this.signature})"
 
   private[scbus] def encode(value: A): Handle =
-    val fields = unpack(value)
-    NativeValue.tuple(codecs.size)(i => codecs(i).encode(fields(i)))
+    val fields = this.unpack(value)
+    NativeValue.tuple(this.codecs.size)(i => this.codecs(i).encode(fields(i)))
 
   private[scbus] def decode(body: Handle): A =
-    NativeValue.checkType(body, expected)
-    decodeFields(body)
+    NativeValue.checkType(body, this.expected)
+    this.decodeFields(body)
 
   private[scbus] def decodeFields(body: Handle): A =
-    pack(
-      Vector.tabulate(codecs.size)(i =>
-        NativeValue.child(body, i)(codecs(i).read)
+    this.pack(
+      Vector.tabulate(this.codecs.size)(i =>
+        NativeValue.child(body, i)(this.codecs(i).read)
       )
     )
 
@@ -288,7 +297,10 @@ object Arguments:
     )
 
 final case class UInt32(value: Long):
-  require(value >= 0 && value <= 0xffffffffL, s"Out of range: $value")
+  require(
+    this.value >= 0 && this.value <= 0xffffffffL,
+    s"Out of range: ${this.value}"
+  )
 
 object UInt32:
   given Codec[UInt32] with
@@ -300,7 +312,7 @@ object UInt32:
     )
 
 final case class UInt8(value: Int):
-  require(value >= 0 && value <= 255, s"Out of range: $value")
+  require(this.value >= 0 && this.value <= 255, s"Out of range: ${this.value}")
 
 object UInt8:
   given Codec[UInt8] with
@@ -312,7 +324,10 @@ object UInt8:
     )
 
 final case class UInt16(value: Int):
-  require(value >= 0 && value <= 65535, s"Out of range: $value")
+  require(
+    this.value >= 0 && this.value <= 65535,
+    s"Out of range: ${this.value}"
+  )
 
 object UInt16:
   given Codec[UInt16] with
@@ -326,7 +341,10 @@ object UInt16:
     )
 
 final case class UInt64(value: BigInt):
-  require(value >= 0 && value.bitLength <= 64, s"Out of range: $value")
+  require(
+    this.value >= 0 && this.value.bitLength <= 64,
+    s"Out of range: ${this.value}"
+  )
 
 object UInt64:
   given Codec[UInt64] with
@@ -349,7 +367,7 @@ object Signature:
 
   def literal(value: String): Signature =
     require(value.length <= 255, "D-Bus signatures are limited to 255 bytes")
-    split(value)
+    this.split(value)
     new Signature(value)
 
   private[scbus] def split(value: String): Vector[String] =
@@ -359,11 +377,11 @@ object Signature:
     def complete(index: Int, arrays: Int, structs: Int): Int =
       if index >= value.length || arrays > 32 || structs > 32 then fail()
       value(index) match
-        case code if basic.contains(code) || code == 'v' => index + 1
+        case code if this.basic.contains(code) || code == 'v' => index + 1
         case 'a' if value.lift(index + 1).contains('{') =>
           val key = index + 2
-          if !value.lift(key).exists(basic.contains(_)) || arrays >= 32 then
-            fail()
+          if !value.lift(key).exists(this.basic.contains(_)) || arrays >= 32
+          then fail()
           val end = complete(key + 1, arrays + 1, structs + 1)
           if !value.lift(end).contains('}') then fail()
           end + 1
@@ -388,27 +406,29 @@ final class Variant private (
     private val contents: Array[Byte]
 ):
   def as[A](using codec: Codec[A]): A =
-    DecodingFailure.expose(NativeValue.release(encodeValue())(codec.read))
+    DecodingFailure.expose(NativeValue.release(this.encodeValue())(codec.read))
 
   private[scbus] def encodeValue(): Handle =
-    if signature.value.contains('h') then
+    if this.signature.value.contains('h') then
       throw DBusException(
         DBusError.Encoding("Unix file descriptor transfer is unavailable")
       )
     Zone {
-      val data = if contents.isEmpty then null else contents.at(0)
+      val data = if this.contents.isEmpty then null else this.contents.at(0)
       Native.g_variant_ref_sink(
         Native.scbus_restore(
-          NativeValue.cstring(signature.value),
+          NativeValue.cstring(this.signature.value),
           data,
-          contents.length.toUSize
+          this.contents.length.toUSize
         )
       )
     }
 
 object Variant:
   def apply[A](value: A)(using codec: Codec[A]): Variant =
-    DecodingFailure.expose(NativeValue.release(codec.encode(value))(fromNative))
+    DecodingFailure.expose(
+      NativeValue.release(codec.encode(value))(this.fromNative)
+    )
 
   private[scbus] def fromNative(value: Handle): Variant =
     val signature = Signature.literal(
@@ -434,4 +454,4 @@ object Variant:
         Native.g_variant_ref_sink(Native.g_variant_new_variant(child))
       )
     def decode(value: Handle): Variant =
-      NativeValue.child(value, 0)(fromNative)
+      NativeValue.child(value, 0)(Variant.this.fromNative)

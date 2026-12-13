@@ -1,8 +1,8 @@
 package scbus
 
 import scala.collection.mutable
-import scala.scalanative.unsafe.*
-import scala.scalanative.unsigned.*
+import scala.scalanative.unsafe.{CString, CUnsignedInt, Zone, stackalloc}
+import scala.scalanative.unsigned.UnsignedRichInt
 import scala.util.control.NonFatal
 import zio.{
   Runtime,
@@ -23,19 +23,22 @@ final class DBusApplication private[scbus] (
     scope: Scope,
     allowZIODebug: Boolean
 ):
-  def openSession(): Connection = open(system = false)
-  def openSystem(): Connection = open(system = true)
+  def openSession(): Connection = this.open(system = false)
+  def openSystem(): Connection = this.open(system = true)
 
   private def open(system: Boolean): Connection =
     Unsafe.unsafe { implicit unsafe =>
-      runtime.unsafe
+      this.runtime.unsafe
         .run(
           ZIO
             .acquireRelease(
               ZIO
-                .attempt(Connection.open(system, runtime, scope, allowZIODebug))
+                .attempt(
+                  Connection
+                    .open(system, this.runtime, this.scope, this.allowZIODebug)
+                )
             )(connection => ZIO.attemptBlocking(connection.close()).ignore)
-            .provideEnvironment(ZEnvironment(scope))
+            .provideEnvironment(ZEnvironment(this.scope))
         )
         .getOrThrowFiberFailure()
     }
@@ -43,7 +46,7 @@ final class DBusApplication private[scbus] (
 object DBusApplication:
   /** Open an application with low-overhead handler dispatch. */
   def scoped: ZIO[Scope, Nothing, DBusApplication] =
-    scoped(allowZIODebug = false)
+    this.scoped(allowZIODebug = false)
 
   /** Allow incoming method and property handlers on this application's
     * connections to appear in ZIO fiber dumps when root tracking is enabled.
@@ -63,8 +66,8 @@ trait DBusApp extends ZIOAppDefault:
 
   final def run = ZIO.scoped {
     DBusApplication
-      .scoped(allowZIODebug)
-      .flatMap(app => ZIO.attemptBlocking(start(app)) *> ZIO.never)
+      .scoped(this.allowZIODebug)
+      .flatMap(app => ZIO.attemptBlocking(this.start(app)) *> ZIO.never)
   }
 
 private[scbus] object Connection:
@@ -103,7 +106,7 @@ final class Connection private (
     scope: Scope,
     allowZIODebug: Boolean
 ) extends AutoCloseable:
-  import NativeValue.*
+  import NativeValue.{child, cstring, mapChildren, release, take, text, tuple}
 
   private val gate = new Object
   private var open = true
@@ -131,88 +134,90 @@ final class Connection private (
     var id: CUnsignedInt = 0.toUInt
 
     def offer(body: Handle): Unit =
-      val value = signal.arguments.decode(body)
-      synchronized {
-        if active then
-          if pending.size >= 1024 then
+      val value = this.signal.arguments.decode(body)
+      this.synchronized {
+        if this.active then
+          if this.pending.size >= 1024 then
             System.err.println(
-              s"scbus: signal subscription overflow for ${signal.name}; dropping event"
+              s"scbus: signal subscription overflow for ${this.signal.name}; dropping event"
             )
-          else pending.enqueue(value)
-          if !draining && pending.nonEmpty then
-            draining = true
-            fork(ZIO.attemptBlocking(drain()).ignore)
+          else this.pending.enqueue(value)
+          if !this.draining && this.pending.nonEmpty then
+            this.draining = true
+            Connection.this.fork(ZIO.attemptBlocking(this.drain()).ignore)
       }
 
     private def drain(): Unit =
-      var next = takeNext()
+      var next = this.takeNext()
       while next.nonEmpty do
-        try callback(next.get)
+        try this.callback(next.get)
         catch
           case NonFatal(error) =>
             System.err.println(s"scbus: signal handler failed: $error")
-        next = takeNext()
+        next = this.takeNext()
 
     // Reset the drain flag under the same lock as enqueue so an arrival can start a new drain.
-    private def takeNext(): Option[A] = synchronized {
-      if active && pending.nonEmpty then Some(pending.dequeue())
+    private def takeNext(): Option[A] = this.synchronized {
+      if this.active && this.pending.nonEmpty then Some(this.pending.dequeue())
       else
-        draining = false
+        this.draining = false
         None
     }
 
-    def deactivate(): Unit = synchronized {
-      active = false
-      pending.clear()
+    def deactivate(): Unit = this.synchronized {
+      this.active = false
+      this.pending.clear()
     }
 
     def close(): Unit =
-      deactivate()
-      gate.synchronized {
-        if subscriptions.remove(id).isDefined && open then
-          Native.scbus_unsubscribe(handle, id)
+      this.deactivate()
+      Connection.this.gate.synchronized {
+        if Connection.this.subscriptions
+            .remove(this.id)
+            .isDefined && Connection.this.open
+        then Native.scbus_unsubscribe(Connection.this.handle, this.id)
       }
 
   private def requireOpen(): Unit =
-    if !open || Native.scbus_closed(handle) != 0 then
+    if !this.open || Native.scbus_closed(this.handle) != 0 then
       throw DBusException(DBusError.Disconnected("The connection is closed"))
 
   private val hideDispatchRoots =
-    !allowZIODebug && RuntimeFlags.fiberRoots(runtime.runtimeFlags)
+    !this.allowZIODebug && RuntimeFlags.fiberRoots(this.runtime.runtimeFlags)
 
   private lazy val untrackedRuntime = Runtime(
-    runtime.environment,
-    runtime.fiberRefs,
-    RuntimeFlags.disable(runtime.runtimeFlags)(RuntimeFlag.FiberRoots)
+    this.runtime.environment,
+    this.runtime.fiberRefs,
+    RuntimeFlags.disable(this.runtime.runtimeFlags)(RuntimeFlag.FiberRoots)
   )
 
   private def forkDispatch(effect: ZIO[Any, Nothing, Unit]): Unit =
-    if hideDispatchRoots then
+    if this.hideDispatchRoots then
       // Skip root registration for both the launcher and the scoped child.
       // Restore tracking inside the child for fibers started by user code.
-      fork(
+      this.fork(
         effect.withRuntimeFlags(RuntimeFlags.enable(RuntimeFlag.FiberRoots)),
-        untrackedRuntime
+        this.untrackedRuntime
       )
-    else fork(effect)
+    else this.fork(effect)
 
   private def fork(
       effect: ZIO[Any, Nothing, Unit],
-      launcher: Runtime[Any] = runtime
+      launcher: Runtime[Any] = this.runtime
   ): Unit =
     Unsafe.unsafe { implicit unsafe =>
-      launcher.unsafe.fork(effect.forkIn(scope).unit)
+      launcher.unsafe.fork(effect.forkIn(this.scope).unit)
       ()
     }
 
   // Retain the handle under the gate so the operation can run while close releases the owner's reference.
   private def withHandle[A](use: Handle => A): A =
-    gate.synchronized {
-      requireOpen()
-      Native.scbus_ref(handle)
+    this.gate.synchronized {
+      this.requireOpen()
+      Native.scbus_ref(this.handle)
     }
-    try use(handle)
-    finally Native.scbus_unref(handle)
+    try use(this.handle)
+    finally Native.scbus_unref(this.handle)
 
   private def startPolling(): Unit =
     // One cancelable child for the lifetime of the poller. Forking on each
@@ -220,51 +225,51 @@ final class Connection private (
     var cancelled = false
 
     def pollLoop(): Unit =
-      val retained = gate.synchronized {
-        if open && !cancelled then
-          Native.scbus_ref(handle)
+      val retained = this.gate.synchronized {
+        if this.open && !cancelled then
+          Native.scbus_ref(this.handle)
           true
         else false
       }
       if retained then
         try
-          while gate.synchronized(open && !cancelled) do
-            try pollOnce()
+          while this.gate.synchronized(this.open && !cancelled) do
+            try this.pollOnce()
             catch
               case NonFatal(error) =>
                 System.err.println(s"scbus: dispatch failed: $error")
-        finally Native.scbus_unref(handle)
+        finally Native.scbus_unref(this.handle)
 
-    fork(
+    this.fork(
       ZIO
         .attemptBlockingCancelable(pollLoop())(ZIO.succeed {
-          gate.synchronized {
+          this.gate.synchronized {
             // A wakeup alone would let the next iteration block again.
             cancelled = true
-            if open then Native.scbus_wake(handle)
+            if this.open then Native.scbus_wake(this.handle)
           }
         })
         .orDie
     )
 
   private def pollOnce(): Unit =
-    val event = Native.scbus_poll(handle)
+    val event = Native.scbus_poll(this.handle)
     if event != null then
       val subscription = Native.scbus_event_subscription(event)
       if subscription != 0.toUInt then
         try
-          gate
-            .synchronized(subscriptions.get(subscription))
+          this.gate
+            .synchronized(this.subscriptions.get(subscription))
             .foreach(_.offer(Native.scbus_event_body(event)))
         finally Native.scbus_event_free(event)
       else
-        forkDispatch(
+        this.forkDispatch(
           ZIO.scoped(
             ZIO
               .acquireRelease(ZIO.succeed(event))(value =>
                 ZIO.succeed(Native.scbus_event_free(value))
               )
-              .flatMap(dispatch)
+              .flatMap(this.dispatch)
           )
         )
 
@@ -279,8 +284,8 @@ final class Connection private (
         val targetInterface =
           if isPropertyCall then child(body, 0)(summon[Codec[String]].read)
           else interface
-        val entry = gate
-          .synchronized(exports.get((path, targetInterface)))
+        val entry = this.gate
+          .synchronized(this.exports.get((path, targetInterface)))
           .getOrElse(
             throw DBusException(
               DBusError.Remote(
@@ -290,7 +295,7 @@ final class Connection private (
             )
           )
         if isPropertyCall then
-          ZIO.attemptBlocking(propertyCall(entry, member, body))
+          ZIO.attemptBlocking(this.propertyCall(entry, member, body))
         else
           entry.definition.methods
             .find(_.name == member)
@@ -308,7 +313,7 @@ final class Connection private (
       }
       .flatten
       .foldZIO(
-        error => ZIO.succeed(replyError(event, error)),
+        error => ZIO.succeed(this.replyError(event, error)),
         body => ZIO.succeed(release(body)(Native.scbus_reply(event, _)))
       )
 
@@ -387,14 +392,14 @@ final class Connection private (
         )
 
   def claimName(name: WellKnownName): Registration =
-    gate.synchronized {
-      requireOpen()
-      if names.contains(name.value) then
+    this.gate.synchronized {
+      this.requireOpen()
+      if this.names.contains(name.value) then
         throw DBusException(
           DBusError.Lifecycle(s"Name already claimed: ${name.value}")
         )
-      val result = call(
-        daemon,
+      val result = this.call(
+        this.daemon,
         "org.freedesktop.DBus",
         "RequestName",
         Arguments.pair[String, UInt32],
@@ -405,14 +410,18 @@ final class Connection private (
         throw DBusException(
           DBusError.Lifecycle(s"Could not claim ${name.value}")
         )
-      names += name.value
+      this.names += name.value
     }
     new Registration:
-      def close(): Unit = gate.synchronized {
-        if names.remove(name.value) && open && Native.scbus_closed(handle) == 0
+      def close(): Unit = Connection.this.gate.synchronized {
+        if Connection.this.names.remove(
+            name.value
+          ) && Connection.this.open && Native.scbus_closed(
+            Connection.this.handle
+          ) == 0
         then
-          call(
-            daemon,
+          Connection.this.call(
+            Connection.this.daemon,
             "org.freedesktop.DBus",
             "ReleaseName",
             Arguments.one[String],
@@ -425,7 +434,7 @@ final class Connection private (
   def `export`[A <: DBusInterface](path: ObjectPath, service: A)(using
       definition: InterfaceDef[A]
   ): Registration =
-    exportObject(path, ExportBinding(service, definition))
+    this.exportObject(path, ExportBinding(service, definition))
 
   /** Exports several interfaces at one path. Closing the registration removes
     * the interfaces added by this call.
@@ -456,10 +465,10 @@ final class Connection private (
     val token = new Object
     val registered = mutable.ArrayBuffer.empty[((String, String), CUnsignedInt)]
     val attached = mutable.ArrayBuffer.empty[DBusInterface]
-    gate.synchronized {
-      requireOpen()
+    this.gate.synchronized {
+      this.requireOpen()
       if entries.exists { (_, definition) =>
-          exports.contains((path.value, definition.name))
+          this.exports.contains((path.value, definition.name))
         }
       then
         throw DBusException(
@@ -485,7 +494,7 @@ final class Connection private (
               (name, payload) => {
                 signalEntries.filter(_._2.name == name) match
                   case Vector((interface, signal)) =>
-                    emitSignal(path, interface, signal, payload)
+                    this.emitSignal(path, interface, signal, payload)
                   case Vector() =>
                     throw DBusException(
                       DBusError.Encoding(s"Unknown signal $name")
@@ -507,7 +516,7 @@ final class Connection private (
                   case 0 => ()
                   case 1 => args.productElement(0)
                   case _ => args
-                emitSignal(path, interface, declaration, payload)
+                this.emitSignal(path, interface, declaration, payload)
               ,
               (interface, name) =>
                 val property = interfaces
@@ -518,7 +527,7 @@ final class Connection private (
                       DBusError.Encoding(s"Unknown property $interface.$name")
                     )
                   )
-                notifyProperty(path, interface, property, service)
+                this.notifyProperty(path, interface, property, service)
             )
           )
           attached += service
@@ -528,7 +537,7 @@ final class Connection private (
             val problem = stackalloc[CString]()
             !problem = null
             val registration = Native.scbus_register(
-              handle,
+              this.handle,
               cstring(path.value),
               cstring(definition.xml(service)),
               problem
@@ -539,23 +548,24 @@ final class Connection private (
           }
           val key = (path.value, definition.name)
           registered += ((key, id))
-          exports(key) = Export(id, service, definition, token)
+          this.exports(key) = Export(id, service, definition, token)
         }
       catch
         case NonFatal(error) =>
           registered.foreach { (key, id) =>
-            exports.remove(key)
-            Native.scbus_unregister(handle, id)
+            this.exports.remove(key)
+            Native.scbus_unregister(this.handle, id)
           }
           attached.foreach(_.detach(token))
           throw error
     }
     new Registration:
-      def close(): Unit = gate.synchronized {
+      def close(): Unit = Connection.this.gate.synchronized {
         registered.foreach { (key, id) =>
-          if exports.get(key).exists(_.id == id) then
-            exports.remove(key)
-            if open then Native.scbus_unregister(handle, id)
+          if Connection.this.exports.get(key).exists(_.id == id) then
+            Connection.this.exports.remove(key)
+            if Connection.this.open then
+              Native.scbus_unregister(Connection.this.handle, id)
         }
         attached.foreach(_.detach(token))
         attached.clear()
@@ -570,20 +580,20 @@ final class Connection private (
       address: ObjectAddress,
       interface: String,
       signal: Signal[A]
-  )(callback: A => Unit): Registration = gate.synchronized {
-    requireOpen()
+  )(callback: A => Unit): Registration = this.gate.synchronized {
+    this.requireOpen()
     Names.interface(interface)
     val listener = new Listener(signal, callback)
     listener.id = Zone {
       Native.scbus_subscribe(
-        handle,
+        this.handle,
         cstring(address.destination.value),
         cstring(address.path.value),
         cstring(interface),
         cstring(signal.name)
       )
     }
-    subscriptions(listener.id) = listener
+    this.subscriptions(listener.id) = listener
     listener
   }
 
@@ -596,7 +606,7 @@ final class Connection private (
     val arguments = signal.arguments.asInstanceOf[Arguments[Any]]
     try
       release(arguments.encode(value)) { body =>
-        withHandle { bus =>
+        this.withHandle { bus =>
           Zone {
             val problem = stackalloc[CString]()
             !problem = null
@@ -636,14 +646,14 @@ final class Connection private (
           )
         }
         val value = Variant(getter(service))(using property.codec)
-        emitSignal(
+        this.emitSignal(
           path,
           standard,
           signal,
           Vector(interface, Map(property.name -> value), Vector.empty[String])
         )
       case ChangePolicy.Invalidates =>
-        emitSignal(
+        this.emitSignal(
           path,
           standard,
           signal,
@@ -663,7 +673,7 @@ final class Connection private (
       interface: String,
       property: String
   )(callback: PropertyChange[A] => Unit): Registration =
-    subscribe(
+    this.subscribe(
       address,
       "org.freedesktop.DBus.Properties",
       Connection.propertiesChanged
@@ -692,7 +702,9 @@ final class Connection private (
     Names.member(method)
     release(input.encode(value)) { body =>
       DecodingFailure.expose(
-        release(callNative(address, interface, method, body))(output.decode)
+        release(this.callNative(address, interface, method, body))(
+          output.decode
+        )
       )
     }
 
@@ -702,7 +714,7 @@ final class Connection private (
       method: String,
       body: Handle
   ): Handle =
-    withHandle { bus =>
+    this.withHandle { bus =>
       Zone {
         val problem = stackalloc[CString]()
         val remote = stackalloc[CString]()
@@ -715,7 +727,7 @@ final class Connection private (
           cstring(interface),
           cstring(method),
           body,
-          timeoutMillis,
+          this.timeoutMillis,
           problem,
           remote
         )
@@ -743,7 +755,8 @@ final class Connection private (
     release(Arguments.pair[String, String].encode((interface, property))) {
       body =>
         release(
-          callNative(address, "org.freedesktop.DBus.Properties", "Get", body)
+          this
+            .callNative(address, "org.freedesktop.DBus.Properties", "Get", body)
         ) { result =>
           if text(Native.g_variant_get_type_string(result)) != "(v)" then
             throw DBusException(
@@ -770,7 +783,7 @@ final class Connection private (
         Codec.untyped(summon[Codec[Variant]])
       )
     )
-    call(
+    this.call(
       address,
       "org.freedesktop.DBus.Properties",
       "Set",
@@ -780,7 +793,7 @@ final class Connection private (
     )
 
   def getAll(address: ObjectAddress, interface: String): Map[String, Variant] =
-    call(
+    this.call(
       address,
       "org.freedesktop.DBus.Properties",
       "GetAll",
@@ -801,7 +814,7 @@ final class Connection private (
     Names.interface(interface)
     Names.member(method)
     release(tuple(arguments.size)(i => arguments(i).encodeValue())) { body =>
-      release(callNative(address, interface, method, body)) { reply =>
+      release(this.callNative(address, interface, method, body)) { reply =>
         DecodingFailure.expose(mapChildren(reply)(Variant.fromNative))
       }
     }
@@ -819,10 +832,10 @@ final class Connection private (
       .catchAllCause { cause =>
         ZIO.succeed(System.err.println(s"scbus: reply callback failed: $cause"))
       }
-    fork(effect)
+    this.fork(effect)
 
   def introspect(address: ObjectAddress): String =
-    call(
+    this.call(
       address,
       "org.freedesktop.DBus.Introspectable",
       "Introspect",
@@ -831,21 +844,21 @@ final class Connection private (
       Arguments.one[String]
     )
 
-  override def close(): Unit = gate.synchronized {
-    if open then
-      open = false
-      subscriptions.foreach { (id, listener) =>
+  override def close(): Unit = this.gate.synchronized {
+    if this.open then
+      this.open = false
+      this.subscriptions.foreach { (id, listener) =>
         listener.deactivate()
-        Native.scbus_unsubscribe(handle, id)
+        Native.scbus_unsubscribe(this.handle, id)
       }
-      subscriptions.clear()
-      exports.values.foreach { entry =>
+      this.subscriptions.clear()
+      this.exports.values.foreach { entry =>
         entry.service.detach(entry.token)
-        Native.scbus_unregister(handle, entry.id)
+        Native.scbus_unregister(this.handle, entry.id)
       }
-      exports.clear()
-      names.clear()
-      Native.scbus_close(handle)
+      this.exports.clear()
+      this.names.clear()
+      Native.scbus_close(this.handle)
   }
 
 final case class ExportBinding[A <: DBusInterface](
@@ -853,4 +866,4 @@ final case class ExportBinding[A <: DBusInterface](
     definition: InterfaceDef[A]
 ):
   private[scbus] def erased: (DBusInterface, InterfaceDef[DBusInterface]) =
-    (service, definition.asInstanceOf[InterfaceDef[DBusInterface]])
+    (this.service, this.definition.asInstanceOf[InterfaceDef[DBusInterface]])

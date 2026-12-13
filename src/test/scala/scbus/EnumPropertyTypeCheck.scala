@@ -29,7 +29,7 @@ object EnumPropertyTypeCheck:
         case HTTPServer, QuietOutput
       @DBusInterfaceName("org.example.EnumProperty")
       trait Contract extends DBusInterface:
-        @DBusProperty(access = ReadOnly)
+        @DBusProperty(access = PropertyAccess.ReadOnly)
         def Mode: Basic
       InterfaceDef.derived[Contract]()
     """) then error("A basic enum should derive a D-Bus property codec")
@@ -40,7 +40,7 @@ object EnumPropertyTypeCheck:
         case Data(value: Int)
       @DBusInterfaceName("org.example.EnumProperty")
       trait Contract extends DBusInterface:
-        @DBusProperty(access = ReadOnly)
+        @DBusProperty(access = PropertyAccess.ReadOnly)
         def Mode: WithPayload
       InterfaceDef.derived[Contract]()
     """) then error("An enum with a parameterized case should fail to derive")
@@ -50,7 +50,7 @@ object EnumPropertyTypeCheck:
         case First extends WithConstructor(0)
       @DBusInterfaceName("org.example.EnumProperty")
       trait Contract extends DBusInterface:
-        @DBusProperty(access = ReadOnly)
+        @DBusProperty(access = PropertyAccess.ReadOnly)
         def Mode: WithConstructor
       InterfaceDef.derived[Contract]()
     """) then error("An enum with constructor parameters should fail to derive")
@@ -60,10 +60,10 @@ object EnumPropertyTypeCheck:
         case HTTPServer, HttpServer
       @DBusInterfaceName("org.example.EnumProperty")
       trait Contract extends DBusInterface:
-        @DBusProperty(access = ReadOnly)
+        @DBusProperty(access = PropertyAccess.ReadOnly)
         def Mode: DuplicateNames
       InterfaceDef.derived[Contract]()
     """) then
       error("Enum cases with duplicate snake_case names should fail to derive")
 
-  verify()
+  this.verify()

@@ -1,16 +1,16 @@
 package scbus
 
 import scala.deriving.Mirror
-import scala.quoted.*
+import scala.quoted.{Expr, Quotes, Type, Varargs, quotes}
 import zio.Task
 
 private object ContractDerivation:
   def derivedCodec[A: Type](mirror: Expr[Mirror.Of[A]])(using
       Quotes
   ): Expr[Codec[A]] =
-    import quotes.reflect.*
+    import quotes.reflect.{Flags, TypeRepr, report}
     val product = TypeRepr.of[A].dealias
-    if product.typeSymbol.flags.is(Flags.Enum) then return propertyCodec[A]
+    if product.typeSymbol.flags.is(Flags.Enum) then return this.propertyCodec[A]
     if !product.typeSymbol.flags
         .is(Flags.Case) || product.typeSymbol.flags.is(Flags.Module)
     then
@@ -41,7 +41,7 @@ private object ContractDerivation:
   private def tupleElements(using quotes: Quotes)(
       tpe: quotes.reflect.TypeRepr
   ): List[quotes.reflect.TypeRepr] =
-    import quotes.reflect.*
+    import quotes.reflect.{AppliedType, TypeRepr, report}
     tpe.dealias match
       case AppliedType(base, elements)
           if base.typeSymbol.fullName.matches("scala.Tuple[0-9]+") =>
@@ -50,7 +50,7 @@ private object ContractDerivation:
         normalized.asType match
           case '[EmptyTuple] => Nil
           case '[head *: tail] =>
-            TypeRepr.of[head] :: tupleElements(TypeRepr.of[tail])
+            TypeRepr.of[head] :: this.tupleElements(TypeRepr.of[tail])
           case _ =>
             report.errorAndAbort(
               s"Expected a concrete signal argument tuple, found ${tpe.show}"
@@ -59,7 +59,7 @@ private object ContractDerivation:
   private def signalFields(using quotes: Quotes)(
       service: quotes.reflect.TypeRepr
   ): List[quotes.reflect.Symbol] =
-    import quotes.reflect.*
+    import quotes.reflect.{Flags, TypeRepr}
     service.typeSymbol.declaredFields.filter { field =>
       !field.flags.is(Flags.Private) && !field.flags.is(Flags.Protected) &&
       (service.memberType(field).widenTermRefByName <:< TypeRepr
@@ -70,7 +70,7 @@ private object ContractDerivation:
   private def annotationArguments(using quotes: Quotes)(
       term: quotes.reflect.Term
   ): List[quotes.reflect.Term] =
-    import quotes.reflect.*
+    import quotes.reflect.{Apply, Block, Inlined, NamedArg, Term, Typed, report}
     term match
       case Apply(_, values) =>
         values.map {
@@ -79,14 +79,15 @@ private object ContractDerivation:
         }
       case Block(statements, result) =>
         val locals = statements.iterator.flatMap {
-          case definition: ValDef => definition.rhs.map(definition.symbol -> _)
-          case _                  => None
+          case definition: quotes.reflect.ValDef =>
+            definition.rhs.map(definition.symbol -> _)
+          case _ => None
         }.toMap
         def resolve(value: Term): Term =
           locals.get(value.symbol).fold(value)(resolve)
-        annotationArguments(result).map(resolve)
-      case Inlined(_, _, value) => annotationArguments(value)
-      case Typed(value, _)      => annotationArguments(value)
+        this.annotationArguments(result).map(resolve)
+      case Inlined(_, _, value) => this.annotationArguments(value)
+      case Typed(value, _)      => this.annotationArguments(value)
       case _ =>
         report.errorAndAbort("Expected an annotation with arguments", term.pos)
 
@@ -100,12 +101,12 @@ private object ContractDerivation:
       annotation: quotes.reflect.Term,
       default: Option[String] = None
   ): String =
-    import quotes.reflect.*
+    import quotes.reflect.{Literal, StringConstant, report}
     def useDefault(): String =
       default.getOrElse(
         report.errorAndAbort("Expected a literal D-Bus name", annotation.pos)
       )
-    annotationArguments(annotation).headOption match
+    this.annotationArguments(annotation).headOption match
       case Some(Literal(StringConstant(name))) if name.nonEmpty => name
       case Some(Literal(StringConstant(_))) | None              => useDefault()
       case Some(value) if value.symbol.name.contains("$default$") =>
@@ -114,7 +115,7 @@ private object ContractDerivation:
         report.errorAndAbort("Expected a literal D-Bus name", value.pos)
 
   private def checkedSignalName(using quotes: Quotes)(name: String): String =
-    import quotes.reflect.*
+    import quotes.reflect.report
     if name.length > 255 || !name.matches("[A-Za-z_][A-Za-z0-9_]*") then
       report.errorAndAbort(s"Invalid D-Bus signal name: $name")
     name
@@ -123,31 +124,39 @@ private object ContractDerivation:
       service: quotes.reflect.TypeRepr,
       field: quotes.reflect.Symbol
   ): String =
-    import quotes.reflect.*
+    import quotes.reflect.{ConstantType, Refinement, StringConstant, TypeRepr}
     def nameIn(tpe: TypeRepr): Option[String] = tpe.dealias match
-      case Refinement(_, "WireName", bounds: TypeBounds) =>
+      case Refinement(_, "WireName", bounds: quotes.reflect.TypeBounds) =>
         bounds.hi match
           case ConstantType(StringConstant(value)) => Some(value)
           case _                                   => None
       case Refinement(parent, _, _) => nameIn(parent)
       case _                        => None
-    checkedSignalName(
+    this.checkedSignalName(
       nameIn(service.memberType(field).widenTermRefByName)
-        .getOrElse(snakeCase(field.name))
+        .getOrElse(this.snakeCase(field.name))
     )
 
   def makeSignal[Args <: Tuple: Type](
       name: Expr[Option[String]],
       make: Expr[Option[String] => SignalProperty[Args]]
   )(using quotes: Quotes): Expr[SignalProperty[Args]] =
-    import quotes.reflect.*
+    import quotes.reflect.{
+      ConstantType,
+      Refinement,
+      StringConstant,
+      TypeBounds,
+      TypeRepr,
+      asTerm,
+      report
+    }
     name match
       case '{ None } => '{ $make(None) }
       case _
           if name.asTerm.underlyingArgument.symbol.name == "DBusSignal$default$2" =>
         '{ $make(None) }
       case '{ Some[String]($value) } =>
-        val wire = checkedSignalName(value.valueOrAbort)
+        val wire = this.checkedSignalName(value.valueOrAbort)
         // Keep the override in the field's inferred type for later interface and proxy derivation.
         val constant = ConstantType(StringConstant(wire))
         val signalType = Refinement(
@@ -172,8 +181,8 @@ private object ContractDerivation:
       property: Expr[SignalProperty[Args]],
       arguments: Expr[Seq[Any]]
   )(using quotes: Quotes): Expr[Unit] =
-    import quotes.reflect.*
-    val expected = tupleElements(TypeRepr.of[Args])
+    import quotes.reflect.{TypeRepr, asTerm, report}
+    val expected = this.tupleElements(TypeRepr.of[Args])
     val actual = arguments match
       case Varargs(values) => values.toList
       case _ =>
@@ -201,7 +210,23 @@ private object ContractDerivation:
     }
 
   private def propertyCodec[A: Type](using quotes: Quotes): Expr[Codec[A]] =
-    import quotes.reflect.*
+    import quotes.reflect.{
+      CaseDef,
+      Flags,
+      IntConstant,
+      Lambda,
+      Literal,
+      Match,
+      MethodType,
+      Ref,
+      Select,
+      StringConstant,
+      Symbol,
+      TypeRepr,
+      Wildcard,
+      asTerm,
+      report
+    }
     val tpe = TypeRepr.of[A].dealias
     val symbol = tpe.typeSymbol
     if !symbol.flags.is(Flags.Enum) then
@@ -218,7 +243,7 @@ private object ContractDerivation:
           s"D-Bus enum ${tpe.show} requires a basic enum with parameterless singleton cases"
         )
 
-      val names = cases.map(value => snakeCase(value.name))
+      val names = cases.map(value => this.snakeCase(value.name))
       if names.exists(name => !name.matches("[a-z0-9]+(_[a-z0-9]+)*")) then
         report.errorAndAbort(
           s"D-Bus enum ${tpe.show} has a case name that cannot be converted to snake_case"
@@ -273,7 +298,20 @@ private object ContractDerivation:
   def derive[A <: DBusInterface: Type](using
       quotes: Quotes
   ): Expr[InterfaceDef[A]] =
-    import quotes.reflect.*
+    import quotes.reflect.{
+      Apply,
+      Flags,
+      Lambda,
+      Literal,
+      MethodType,
+      Select,
+      StringConstant,
+      Symbol,
+      Term,
+      TypeRepr,
+      asTerm,
+      report
+    }
 
     val service = TypeRepr.of[A]
     val contract = service.typeSymbol
@@ -282,7 +320,7 @@ private object ContractDerivation:
       symbol.getAnnotation(TypeRepr.of[T].typeSymbol)
 
     val interface = annotation[DBusInterfaceName](contract)
-      .map(marker => wireName(marker))
+      .map(marker => this.wireName(marker))
       .getOrElse {
         report.errorAndAbort(
           s"${contract.name} needs a @DBusInterfaceName annotation"
@@ -302,10 +340,11 @@ private object ContractDerivation:
               s"${member.name} must have one ordinary parameter list"
             )
           (method.paramNames.zip(method.paramTypes), method.resType, true)
-        case _: PolyType =>
+        case _: quotes.reflect.PolyType =>
           report.errorAndAbort(s"${member.name} must be monomorphic")
-        case byName: ByNameType => (Nil, byName.underlying, false)
-        case result             => (Nil, result, false)
+        case byName: quotes.reflect.ByNameType =>
+          (Nil, byName.underlying, false)
+        case result => (Nil, result, false)
 
     def codec(tpe: TypeRepr): Expr[Codec[Any]] = tpe.asType match
       case '[t] =>
@@ -347,8 +386,8 @@ private object ContractDerivation:
 
     def method(member: Symbol, marker: Term): Expr[Method[A]] =
       val (parameters, result, parens) = signature(member)
-      val name = Expr(wireName(marker, Some(snakeCase(member.name))))
-      val outName = annotationArguments(marker).lift(1) match
+      val name = Expr(this.wireName(marker, Some(this.snakeCase(member.name))))
+      val outName = this.annotationArguments(marker).lift(1) match
         case None => ""
         case Some(Literal(StringConstant(value))) =>
           if value.nonEmpty && (value.length > 255 || !value.matches(
@@ -384,7 +423,7 @@ private object ContractDerivation:
           s"${member.name} can have at most one UniqueName argument"
         )
       val names =
-        Expr.ofList(wire.map(parameter => Expr(snakeCase(parameter._1))))
+        Expr.ofList(wire.map(parameter => Expr(this.snakeCase(parameter._1))))
       val codecs = Expr.ofSeq(wire.map(parameter => codec(parameter._2)))
       val inputs = '{ Arguments.fields($codecs.toVector) }
       def withSender[R: Type](
@@ -466,7 +505,7 @@ private object ContractDerivation:
         case (false, true) => "write"
         case _ => report.errorAndAbort(s"No accessors for property $wire")
       def metadata(marker: Term): (String, String, Expr[ChangePolicy]) =
-        val args = annotationArguments(marker)
+        val args = this.annotationArguments(marker)
         val declaredAccess = args(1).symbol.name
         val change = args
           .lift(2)
@@ -513,7 +552,7 @@ private object ContractDerivation:
         )
       value.asType match
         case '[v] =>
-          val codec = propertyCodec[v]
+          val codec = this.propertyCodec[v]
           val name = Expr(wire)
           val read =
             get.map(member => invoke[v](member, Nil, signature(member)._3))
@@ -548,7 +587,7 @@ private object ContractDerivation:
         )
       val parameters =
         service.memberType(member).widenTermRefByName.dealias.asType match
-          case '[SignalProperty[args]] => tupleElements(TypeRepr.of[args])
+          case '[SignalProperty[args]] => this.tupleElements(TypeRepr.of[args])
           case _ =>
             report.errorAndAbort(
               s"Signal ${member.name} needs type SignalProperty[Args]"
@@ -576,17 +615,22 @@ private object ContractDerivation:
     val properties = members
       .flatMap(member => annotation[DBusProperty](member).map(member -> _))
       .groupBy { (member, marker) =>
-        wireName(marker, Some(snakeCase(propertyName(member.name))))
+        this.wireName(
+          marker,
+          Some(this.snakeCase(this.propertyName(member.name)))
+        )
       }
       .toList
       .sortBy(_._1)
     val names = methods.map { (member, marker) =>
-      wireName(marker, Some(snakeCase(member.name)))
+      this.wireName(marker, Some(this.snakeCase(member.name)))
     }
     if names.distinct.size != names.size then
       report.errorAndAbort("Duplicate D-Bus method names")
     val signals =
-      signalFields(service).map(field => field -> signalName(service, field))
+      this
+        .signalFields(service)
+        .map(field => field -> this.signalName(service, field))
     if signals.map(_._2).distinct.size != signals.size then
       report.errorAndAbort("Duplicate D-Bus signal names")
     val signalValues = Expr.ofSeq(signals.map { (field, wire) =>
@@ -609,7 +653,18 @@ private object ContractDerivation:
       connection: Expr[Connection],
       address: Expr[ObjectAddress]
   )(using quotes: Quotes): Expr[Any] =
-    import quotes.reflect.*
+    import quotes.reflect.{
+      AppliedType,
+      Apply,
+      MethodType,
+      Refinement,
+      Select,
+      Symbol,
+      Term,
+      TypeRepr,
+      asTerm,
+      report
+    }
 
     type Operation = (RemoteProxy, Seq[Any]) => Any
     type Callback = (Signal[?], (Any, Tuple) => Unit)
@@ -624,8 +679,8 @@ private object ContractDerivation:
       service.memberType(member) match
         case method: MethodType =>
           (method.paramNames.zip(method.paramTypes), method.resType)
-        case result: ByNameType => (Nil, result.underlying)
-        case result             => (Nil, result)
+        case result: quotes.reflect.ByNameType => (Nil, result.underlying)
+        case result                            => (Nil, result)
 
     def methodType(
         parameters: List[(String, TypeRepr)],
@@ -664,7 +719,7 @@ private object ContractDerivation:
           case _          => result
         (
           member.name,
-          wireName(annotation, Some(snakeCase(member.name))),
+          this.wireName(annotation, Some(this.snakeCase(member.name))),
           parameters.filterNot(_._2 =:= TypeRepr.of[UniqueName]),
           output
         )
@@ -673,20 +728,20 @@ private object ContractDerivation:
     val properties = contract.declaredMethods.flatMap { member =>
       marker[DBusProperty](member).map { annotation =>
         val (parameters, result) = signature(member)
-        val accessor = propertyName(member.name)
+        val accessor = this.propertyName(member.name)
         (
           member.name,
-          wireName(annotation, Some(snakeCase(accessor))),
-          wireName(annotation, Some(accessor)),
+          this.wireName(annotation, Some(this.snakeCase(accessor))),
+          this.wireName(annotation, Some(accessor)),
           parameters,
           result
         )
       }
     }
-    val signals = signalFields(service).map { field =>
+    val signals = this.signalFields(service).map { field =>
       val parameters =
         service.memberType(field).widenTermRefByName.dealias.asType match
-          case '[SignalProperty[args]] => tupleElements(TypeRepr.of[args])
+          case '[SignalProperty[args]] => this.tupleElements(TypeRepr.of[args])
           case _ =>
             report.errorAndAbort(
               s"Signal ${field.name} needs type SignalProperty[Args]"
@@ -701,7 +756,7 @@ private object ContractDerivation:
         .appliedTo(parameters :+ TypeRepr.of[Unit])
       (
         field.name,
-        signalName(service, field),
+        this.signalName(service, field),
         function,
         callbackInvoker(parameters, function)
       )
@@ -825,4 +880,4 @@ private object ContractDerivation:
               )
           }
 
-    '{ val definition = ${ derive[A] }; ${ builder('definition) } }
+    '{ val definition = ${ this.derive[A] }; ${ builder('definition) } }

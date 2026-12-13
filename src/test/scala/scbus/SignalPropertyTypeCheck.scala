@@ -23,4 +23,4 @@ object SignalPropertyTypeCheck:
     """) then
       error("A signal with four correctly typed arguments should compile")
 
-  verify()
+  this.verify()

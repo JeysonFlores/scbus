@@ -1,6 +1,6 @@
 package scbus.example
 
-import scbus.*
+import scbus.{DBusApplication, ObjectAddress, ObjectPath, WellKnownName}
 import scala.concurrent.Promise
 import zio.{Duration, ZIO, ZIOAppDefault}
 
@@ -10,14 +10,14 @@ object Main extends ZIOAppDefault:
 
   def run = ZIO.scoped {
     for
-      args <- getArgs
+      args <- this.getArgs
       app <- DBusApplication.scoped
       _ <- args.headOption match
         case Some("server") =>
           ZIO.attemptBlocking {
             val bus = app.openSession()
-            bus.`export`[Demo](path, new DemoServer)
-            bus.claimName(name)
+            bus.`export`[Demo](this.path, new DemoServer)
+            bus.claimName(this.name)
             println("scbus server ready")
           } *> ZIO.never
         case Some("client") =>
@@ -26,7 +26,7 @@ object Main extends ZIOAppDefault:
           val message = "Scala ping with signal"
           ZIO.attemptBlocking {
             val bus = app.openSession()
-            val address = ObjectAddress(name, path)
+            val address = ObjectAddress(this.name, this.path)
             val demo = demoProxy(bus, address, message, pong, showMultipleOfTen)
 
             println(s"Ping returned ${demo.ping("Scala ping")}")

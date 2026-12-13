@@ -55,7 +55,7 @@ final class Signal[A] private (
 
 object Signal:
   def apply[A: Codec](name: String, argNames: List[String] = Nil): Signal[A] =
-    of(name, Arguments.one[A], argNames)
+    this.of(name, Arguments.one[A], argNames)
 
   def of[A](
       name: String,
@@ -96,7 +96,7 @@ object Signal:
           case 1 => values.head
           case _ => Tuple.fromArray(values.toArray)
     )
-    of(name, arguments, argumentNames)
+    this.of(name, arguments, argumentNames)
 
 final class SignalProperty[Args <: Tuple] private[scbus] (
     private[scbus] val argumentNames: List[String],
@@ -105,7 +105,7 @@ final class SignalProperty[Args <: Tuple] private[scbus] (
 ):
   type WireName <: String
 
-  def emitTuple(args: Args): Unit = publish(this, args)
+  def emitTuple(args: Args): Unit = this.publish(this, args)
 
   inline def emit(inline arguments: Any*): Unit =
     ${ ContractDerivation.emit[Args]('{ this }, 'arguments) }
@@ -115,15 +115,19 @@ final class SignalBinding[A <: DBusInterface](
     private[scbus] val field: A => SignalProperty[?]
 ):
   private[scbus] def describe(service: A): Signal[?] =
-    val property = field(service)
-    property.nameOverride.filter(_ != declaration.name).foreach { name =>
+    val property = this.field(service)
+    property.nameOverride.filter(_ != this.declaration.name).foreach { name =>
       throw DBusException(
         DBusError.Encoding(
           s"Use an inferred field type for the configured signal name $name"
         )
       )
     }
-    Signal.of(declaration.name, declaration.arguments, property.argumentNames)
+    Signal.of(
+      this.declaration.name,
+      this.declaration.arguments,
+      property.argumentNames
+    )
 
 private[scbus] final class ObjectBinding(
     val token: AnyRef,
@@ -135,20 +139,22 @@ private[scbus] final class ObjectBinding(
 trait DBusInterface:
   private var objectBinding: Option[ObjectBinding] = None
 
-  private[scbus] final def attach(binding: ObjectBinding): Unit = synchronized {
-    if objectBinding.nonEmpty then
-      throw DBusException(
-        DBusError.Lifecycle("The service is already exported")
-      )
-    objectBinding = Some(binding)
-  }
+  private[scbus] final def attach(binding: ObjectBinding): Unit =
+    this.synchronized {
+      if this.objectBinding.nonEmpty then
+        throw DBusException(
+          DBusError.Lifecycle("The service is already exported")
+        )
+      this.objectBinding = Some(binding)
+    }
 
-  private[scbus] final def detach(token: AnyRef): Unit = synchronized {
-    if objectBinding.exists(_.token eq token) then objectBinding = None
+  private[scbus] final def detach(token: AnyRef): Unit = this.synchronized {
+    if this.objectBinding.exists(_.token eq token) then
+      this.objectBinding = None
   }
 
   protected final def emit[A](name: String, payload: A): Unit =
-    binding.emit(name, payload)
+    this.binding.emit(name, payload)
 
   /** Declares a signal on a concrete final field. The default wire name is the
     * field name in snake_case. `args` provides names for introspection in tuple
@@ -161,7 +167,7 @@ trait DBusInterface:
     ${
       ContractDerivation.makeSignal[Args](
         'name,
-        '{ selected => newSignalProperty[Args](args, selected) }
+        '{ selected => this.newSignalProperty[Args](args, selected) }
       )
     }
 
@@ -172,17 +178,17 @@ trait DBusInterface:
     new SignalProperty[Args](
       args.toList,
       name,
-      (property, payload) => binding.emitProperty(property, payload)
+      (property, payload) => this.binding.emitProperty(property, payload)
     )
 
   /** Publishes a property change according to the property's change policy.
     * Call after updating the service state.
     */
   protected final def propertyChanged(interface: String, name: String): Unit =
-    binding.propertyChanged(interface, name)
+    this.binding.propertyChanged(interface, name)
 
-  private def binding: ObjectBinding = synchronized {
-    objectBinding.getOrElse(
+  private def binding: ObjectBinding = this.synchronized {
+    this.objectBinding.getOrElse(
       throw DBusException(DBusError.Lifecycle("The service is not exported"))
     )
   }
@@ -204,7 +210,7 @@ object Method:
       argumentNames: List[String] = Nil,
       out: String = ""
   )(run: (A, In) => Out): Method[A] =
-    async(name, input, output, argumentNames, out)((service, args) =>
+    this.async(name, input, output, argumentNames, out)((service, args) =>
       ZIO.attempt(run(service, args))
     )
 
@@ -215,8 +221,8 @@ object Method:
       argumentNames: List[String] = Nil,
       out: String = ""
   )(run: (A, In) => Task[Out]): Method[A] =
-    withSender(name, input, output, argumentNames, out)((service, _, args) =>
-      run(service, args)
+    this.withSender(name, input, output, argumentNames, out)(
+      (service, _, args) => run(service, args)
     )
 
   def withSender[A <: DBusInterface, In, Out](
@@ -269,7 +275,7 @@ object Property:
     Names.member(name)
     new Property(
       name,
-      ReadOnly,
+      PropertyAccess.ReadOnly,
       change,
       Codec.untyped(summon[Codec[V]]),
       Some(get),
@@ -282,7 +288,7 @@ object Property:
     Names.member(name)
     new Property(
       name,
-      WriteOnly,
+      PropertyAccess.WriteOnly,
       change,
       Codec.untyped(summon[Codec[V]]),
       None,
@@ -299,7 +305,7 @@ object Property:
     Names.member(name)
     new Property(
       name,
-      ReadWrite,
+      PropertyAccess.ReadWrite,
       change,
       Codec.untyped(summon[Codec[V]]),
       Some(get),
@@ -314,15 +320,19 @@ final class InterfaceDef[A <: DBusInterface](
     private[scbus] val signalProperties: Vector[SignalBinding[A]] = Vector.empty
 ):
   val signals: Vector[Signal[?]] =
-    declaredSignals ++ signalProperties.map(_.declaration)
-  Names.interface(name)
-  Vector(methods.map(_.name), properties.map(_.name), signals.map(_.name))
+    this.declaredSignals ++ this.signalProperties.map(_.declaration)
+  Names.interface(this.name)
+  Vector(
+    this.methods.map(_.name),
+    this.properties.map(_.name),
+    this.signals.map(_.name)
+  )
     .foreach { names =>
-      require(names.distinct == names, s"Duplicate members on $name")
+      require(names.distinct == names, s"Duplicate members on ${this.name}")
     }
 
   def signal[S](name: String, arguments: Arguments[S]): Signal[S] =
-    val declaration = signals
+    val declaration = this.signals
       .find(_.name == name)
       .getOrElse(
         throw DBusException(
@@ -347,30 +357,31 @@ final class InterfaceDef[A <: DBusInterface](
           if direction.isEmpty then "" else s""" direction="$direction""""
         s"""<arg type="${codec.signature}"$name$dir/>"""
       }.mkString
-    val methodXml = methods.map { method =>
+    val methodXml = this.methods.map { method =>
       s"""<method name="${method.name}">${args(
           method.input,
           method.argumentNames,
           "in"
         )}${args(method.output, method.outputName.toList, "out")}</method>"""
     }.mkString
-    val propertyXml = properties.map { property =>
+    val propertyXml = this.properties.map { property =>
       s"""<property name="${property.name}" type="${property.codec.signature}" access="${property.access.wire}"><annotation name="org.freedesktop.DBus.Property.EmitsChangedSignal" value="${property.changePolicy.wire}"/></property>"""
     }.mkString
     val signalXml =
-      (declaredSignals ++ signalProperties.map(_.describe(service))).map {
-        signal =>
-          s"""<signal name="${signal.name}">${args(
-              signal.arguments,
-              signal.argumentNames,
-              ""
-            )}</signal>"""
+      (this.declaredSignals ++ this.signalProperties.map(
+        _.describe(service)
+      )).map { signal =>
+        s"""<signal name="${signal.name}">${args(
+            signal.arguments,
+            signal.argumentNames,
+            ""
+          )}</signal>"""
       }.mkString
-    s"""<node><interface name="$name">$methodXml$propertyXml$signalXml</interface></node>"""
+    s"""<node><interface name="${this.name}">$methodXml$propertyXml$signalXml</interface></node>"""
 
 object InterfaceDef:
   inline given derivedBinding[A <: DBusInterface]: InterfaceDef[A] =
-    derived[A]()
+    this.derived[A]()
 
   /** Validates the annotated contract at compile time and builds its dispatch
     * and introspection metadata.

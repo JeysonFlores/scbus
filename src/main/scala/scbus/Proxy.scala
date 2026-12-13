@@ -14,31 +14,31 @@ final class RemoteProxy private[scbus] (
   private val subscriptions = mutable.ArrayBuffer.empty[Registration]
   private var closed = false
 
-  private[scbus] def add(registration: Registration): Unit = synchronized {
-    if closed then
+  private[scbus] def add(registration: Registration): Unit = this.synchronized {
+    if this.closed then
       registration.close()
       throw DBusException(DBusError.Lifecycle("The proxy is closed"))
-    subscriptions += registration
+    this.subscriptions += registration
   }
 
-  private[scbus] def requireOpen(): Unit = synchronized {
-    if closed then
+  private[scbus] def requireOpen(): Unit = this.synchronized {
+    if this.closed then
       throw DBusException(DBusError.Lifecycle("The proxy is closed"))
   }
 
-  def selectDynamic(name: String): Any = applyDynamic(name)()
+  def selectDynamic(name: String): Any = this.applyDynamic(name)()
 
   def applyDynamic(name: String)(arguments: Any*): Any =
-    operations.getOrElse(
+    this.operations.getOrElse(
       name,
       throw DBusException(DBusError.Lifecycle(s"Unknown proxy operation $name"))
     )(this, arguments)
 
   private[scbus] def call(method: Method[?], arguments: Seq[Any]): Any =
-    requireOpen()
-    connection.call(
-      address,
-      interface,
+    this.requireOpen()
+    this.connection.call(
+      this.address,
+      this.interface,
       method.name,
       method.input.asInstanceOf[Arguments[Vector[Any]]],
       arguments.toVector,
@@ -46,32 +46,35 @@ final class RemoteProxy private[scbus] (
     )
 
   private[scbus] def get(property: Property[?]): Any =
-    requireOpen()
-    connection.get[Any](address, interface, property.name)(using property.codec)
-
-  private[scbus] def set(property: Property[?], value: Any): Unit =
-    requireOpen()
-    connection.set[Any](address, interface, property.name, value)(using
+    this.requireOpen()
+    this.connection.get[Any](this.address, this.interface, property.name)(using
       property.codec
     )
 
+  private[scbus] def set(property: Property[?], value: Any): Unit =
+    this.requireOpen()
+    this.connection
+      .set[Any](this.address, this.interface, property.name, value)(using
+        property.codec
+      )
+
   private[scbus] def async(operation: => Any, callback: Any): Unit =
-    connection.async(operation, callback.asInstanceOf[Reply[Any]])
+    this.connection.async(operation, callback.asInstanceOf[Reply[Any]])
 
   private[scbus] def listen(signal: Signal[?])(callback: Any => Unit): Unit =
-    add(
-      connection.subscribe(
-        address,
-        interface,
+    this.add(
+      this.connection.subscribe(
+        this.address,
+        this.interface,
         signal.asInstanceOf[Signal[Any]]
       )(callback)
     )
 
   override def close(): Unit =
-    val active = synchronized {
-      closed = true
-      val result = subscriptions.toVector
-      subscriptions.clear()
+    val active = this.synchronized {
+      this.closed = true
+      val result = this.subscriptions.toVector
+      this.subscriptions.clear()
       result
     }
     active.reverseIterator.foreach(_.close())
@@ -83,9 +86,9 @@ final class SignalListeners private[scbus] (
     signals: Map[String, (Signal[?], (Any, Tuple) => Unit)]
 ) extends Selectable:
   def applyDynamic(name: String)(arguments: Any*): Any =
-    val (signal, invoke) = signals(name)
+    val (signal, invoke) = this.signals(name)
     val callback = arguments.head
-    proxy.listen(signal) { body =>
+    this.proxy.listen(signal) { body =>
       val args = signal.arguments.codecs.size match
         case 0 => EmptyTuple
         case 1 => Tuple1(body)
@@ -105,16 +108,23 @@ final class ProxyBuilder[
 ):
   def apply(configure: Listeners => Unit): Client =
     val proxy =
-      new RemoteProxy(connection, address, definition.name, operations)
+      new RemoteProxy(
+        this.connection,
+        this.address,
+        this.definition.name,
+        this.operations
+      )
     try
-      configure(new SignalListeners(proxy, callbacks).asInstanceOf[Listeners])
+      configure(
+        new SignalListeners(proxy, this.callbacks).asInstanceOf[Listeners]
+      )
       proxy.asInstanceOf[Client]
     catch
       case NonFatal(error) =>
         proxy.close()
         throw error
 
-  def apply(): Client = apply(_ => ())
+  def apply(): Client = this.apply(_ => ())
 
 object ProxyBuilder:
   def derived[Client <: RemoteProxy, Listeners <: SignalListeners](

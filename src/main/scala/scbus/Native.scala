@@ -1,7 +1,25 @@
 package scbus
 
-import scala.scalanative.unsafe.*
-import scala.scalanative.unsigned.*
+import scala.scalanative.unsafe.{
+  CDouble,
+  CInt,
+  CLongLong,
+  CShort,
+  CSize,
+  CString,
+  CUnsignedChar,
+  CUnsignedInt,
+  CUnsignedLongLong,
+  CUnsignedShort,
+  Ptr,
+  Zone,
+  blocking,
+  extern,
+  fromCString,
+  stackalloc,
+  toCString
+}
+import scala.scalanative.unsigned.UnsignedRichInt
 
 private[scbus] type Handle = Ptr[Byte]
 
@@ -119,7 +137,7 @@ private[scbus] object NativeValue:
     while i < expected.length && sig(i) != 0 && sig(i).toChar == expected(i) do
       i += 1
     if i != expected.length || sig(i) != 0 then
-      val actual = text(sig)
+      val actual = this.text(sig)
       throw new DecodingFailure(s"Expected $expected, received $actual")
 
   def cstring(value: String)(using Zone): CString =
@@ -127,15 +145,16 @@ private[scbus] object NativeValue:
     toCString(value, java.nio.charset.StandardCharsets.UTF_8)
 
   def take(value: CString): String =
-    try text(value)
+    try this.text(value)
     finally if value != null then Native.g_free(value)
 
   def parse(signature: String, value: String): Handle = Zone {
     val problem = stackalloc[CString]()
     !problem = null
-    val parsed = Native.scbus_parse(cstring(signature), cstring(value), problem)
+    val parsed =
+      Native.scbus_parse(this.cstring(signature), this.cstring(value), problem)
     if parsed == null then
-      throw DBusException(DBusError.Encoding(take(!problem)))
+      throw DBusException(DBusError.Encoding(this.take(!problem)))
     // g_variant_parse already returns an owned, non-floating reference.
     parsed
   }
@@ -143,7 +162,7 @@ private[scbus] object NativeValue:
   // The builder retains non-floating children. Drop our reference immediately,
   // and release any partially built container if an element fails to encode.
   def build(signature: String)(fill: Handle => Unit): Handle =
-    val builder = Zone { Native.g_variant_builder_new(cstring(signature)) }
+    val builder = Zone { Native.g_variant_builder_new(this.cstring(signature)) }
     try
       fill(builder)
       Native.g_variant_ref_sink(Native.g_variant_builder_end(builder))
@@ -165,9 +184,9 @@ private[scbus] object NativeValue:
         Native.g_variant_unref(fields(count))
 
   def child[A](value: Handle, index: Int)(read: Handle => A): A =
-    release(Native.g_variant_get_child_value(value, index.toUSize))(read)
+    this.release(Native.g_variant_get_child_value(value, index.toUSize))(read)
 
   def mapChildren[A](value: Handle)(read: Handle => A): Vector[A] =
     Vector.tabulate(Native.g_variant_n_children(value).toInt)(index =>
-      child(value, index)(read)
+      this.child(value, index)(read)
     )

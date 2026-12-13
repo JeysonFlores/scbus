@@ -1,6 +1,19 @@
 package scbus.example
 
-import scbus.*
+import scbus.{
+  ChangePolicy,
+  Connection,
+  DBusError,
+  DBusException,
+  DBusInterface,
+  DBusInterfaceName,
+  DBusMethod,
+  DBusProperty,
+  ObjectAddress,
+  PropertyAccess,
+  UniqueName,
+  buildProxy
+}
 import scala.concurrent.Promise
 
 enum DemoOutputMode:
@@ -8,13 +21,22 @@ enum DemoOutputMode:
 
 @DBusInterfaceName("org.example.Demo")
 trait Demo extends DBusInterface:
-  @DBusProperty(access = ReadOnly, emitsChanged = ChangePolicy.Silent)
+  @DBusProperty(
+    access = PropertyAccess.ReadOnly,
+    emitsChanged = ChangePolicy.Silent
+  )
   def counter: Int
 
-  @DBusProperty(access = ReadWrite, emitsChanged = ChangePolicy.Silent)
+  @DBusProperty(
+    access = PropertyAccess.ReadWrite,
+    emitsChanged = ChangePolicy.Silent
+  )
   def outputMode: DemoOutputMode
 
-  @DBusProperty(access = ReadWrite, emitsChanged = ChangePolicy.Silent)
+  @DBusProperty(
+    access = PropertyAccess.ReadWrite,
+    emitsChanged = ChangePolicy.Silent
+  )
   def outputMode_=(mode: DemoOutputMode): Unit
 
   @DBusMethod
@@ -29,8 +51,8 @@ trait Demo extends DBusInterface:
   @DBusMethod
   def pingError(): Unit
 
-  final val pong = DBusSignal[(Int, String)](args = Array("count", "msg"))
-  final val counterMilestone = DBusSignal[Tuple1[Int]](
+  final val pong = this.DBusSignal[(Int, String)](args = Array("count", "msg"))
+  final val counterMilestone = this.DBusSignal[Tuple1[Int]](
     args = Array("count"),
     name = Some("counter_multiple_of_ten")
   )
@@ -39,35 +61,35 @@ final class DemoServer extends Demo:
   private var _counter = 0
   @volatile private var _outputMode = DemoOutputMode.NormalOutput
 
-  def counter: Int = synchronized { _counter }
+  def counter: Int = this.synchronized { this._counter }
 
-  def outputMode: DemoOutputMode = _outputMode
+  def outputMode: DemoOutputMode = this._outputMode
 
   def outputMode_=(mode: DemoOutputMode): Unit =
-    _outputMode = mode
+    this._outputMode = mode
 
   private def log(message: => String): Unit =
-    if outputMode == DemoOutputMode.NormalOutput then println(message)
+    if this.outputMode == DemoOutputMode.NormalOutput then println(message)
 
-  private def nextCount(): Int = synchronized {
-    val previous = _counter
-    _counter += 1
-    if _counter % 10 == 0 then counterMilestone.emit(_counter)
+  private def nextCount(): Int = this.synchronized {
+    val previous = this._counter
+    this._counter += 1
+    if this._counter % 10 == 0 then this.counterMilestone.emit(this._counter)
     previous
   }
 
   def ping(msg: String): Int =
-    log(msg)
-    nextCount()
+    this.log(msg)
+    this.nextCount()
 
   def pingWithSender(messageText: String, sender: UniqueName): Int =
-    log(s"$messageText, from: ${sender.value}")
-    nextCount()
+    this.log(s"$messageText, from: ${sender.value}")
+    this.nextCount()
 
   def pingWithSignal(msg: String): Int =
-    log(msg)
-    val count = nextCount()
-    pong.emit(count, msg)
+    this.log(msg)
+    val count = this.nextCount()
+    this.pong.emit(count, msg)
     count
 
   def pingError(): Unit =

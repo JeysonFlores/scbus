@@ -1,4 +1,4 @@
-import scala.sys.process._
+import scala.sys.process.Process
 
 scalaVersion := "3.3.6"
 
