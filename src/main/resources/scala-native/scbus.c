@@ -1,4 +1,5 @@
 #include <gio/gio.h>
+#include <fcntl.h>
 
 typedef struct {
     gatomicrefcount refs;
@@ -23,6 +24,7 @@ static void lock_context(ScBus *bus) {
 
 typedef struct {
     guint subscription;
+    gboolean name_watch;
     char *sender;
     char *path;
     char *interface;
@@ -61,19 +63,25 @@ ScBus *scbus_open(int system, char **message) {
         report(error, message, NULL);
         return NULL;
     }
+    /* Deliver the closed signal on the same context as the poller, even
+     * when an idle connection has no subscriptions or exported objects. */
+    GMainContext *context = g_main_context_new();
+    g_main_context_push_thread_default(context);
     GDBusConnection *connection = g_dbus_connection_new_for_address_sync(
         address, G_DBUS_CONNECTION_FLAGS_AUTHENTICATION_CLIENT |
                  G_DBUS_CONNECTION_FLAGS_MESSAGE_BUS_CONNECTION,
         NULL, NULL, &error);
+    g_main_context_pop_thread_default(context);
     g_free(address);
     if (!connection) {
+        g_main_context_unref(context);
         report(error, message, NULL);
         return NULL;
     }
     g_dbus_connection_set_exit_on_close(connection, FALSE);
     ScBus *bus = g_new0(ScBus, 1);
     g_atomic_ref_count_init(&bus->refs);
-    bus->context = g_main_context_new();
+    bus->context = context;
     bus->bus = connection;
     g_mutex_init(&bus->poll_entry);
     g_mutex_init(&bus->context_lock);
@@ -105,7 +113,11 @@ void scbus_close(ScBus *bus) {
     lock_context(bus);
     bus->stopped = TRUE;
     g_mutex_unlock(&bus->context_lock);
-    g_dbus_connection_close_sync(bus->bus, NULL, NULL);
+    if (!scbus_closed(bus))
+        g_dbus_connection_close_sync(bus->bus, NULL, NULL);
+    /* Release queued close notifications and watch destroy callbacks before
+     * dropping the private context. No new polls enter a stopped bus. */
+    while (g_main_context_iteration(bus->context, FALSE)) {}
     scbus_unref(bus);
 }
 
@@ -177,6 +189,40 @@ void scbus_unsubscribe(ScBus *bus, guint id) {
     g_dbus_connection_signal_unsubscribe(bus->bus, id);
 }
 
+/* GLib orders the initial result and changes on the thread-default context.
+ * Watch IDs and signal subscription IDs have independent namespaces. */
+static void owner_event(ScSubscription *watch, const char *owner) {
+    ScEvent *event = g_new0(ScEvent, 1);
+    event->name_watch = TRUE;
+    event->subscription = watch->id;
+    event->body = g_variant_ref_sink(g_variant_new("(s)", owner));
+    g_queue_push_tail(&watch->owner->events, event);
+}
+
+static void appeared(GDBusConnection *bus, const char *name,
+                     const char *owner, gpointer data) {
+    owner_event(data, owner);
+}
+
+static void vanished(GDBusConnection *bus, const char *name, gpointer data) {
+    owner_event(data, "");
+}
+
+guint scbus_watch(ScBus *bus, const char *name) {
+    ScSubscription *watch = g_new0(ScSubscription, 1);
+    watch->owner = bus;
+    lock_context(bus);
+    g_main_context_push_thread_default(bus->context);
+    guint id = g_bus_watch_name_on_connection(bus->bus, name,
+        G_BUS_NAME_WATCHER_FLAGS_NONE, appeared, vanished, watch, g_free);
+    watch->id = id;
+    g_main_context_pop_thread_default(bus->context);
+    g_mutex_unlock(&bus->context_lock);
+    return id;
+}
+
+int scbus_event_is_watch(ScEvent *event) { return event->name_watch; }
+
 /* An explicit wakeup can return NULL even while the bus is open. */
 ScEvent *scbus_poll(ScBus *bus) {
     g_mutex_lock(&bus->poll_entry);
@@ -184,7 +230,7 @@ ScEvent *scbus_poll(ScBus *bus) {
     g_mutex_unlock(&bus->poll_entry);
     ScEvent *event = NULL;
     if (!bus->stopped) {
-        if (g_queue_is_empty(&bus->events))
+        if (g_queue_is_empty(&bus->events) && !scbus_closed(bus))
             g_main_context_iteration(bus->context, TRUE);
         event = g_queue_pop_head(&bus->events);
     }
@@ -199,8 +245,22 @@ const char *scbus_event_interface(ScEvent *event) { return event->interface; }
 const char *scbus_event_member(ScEvent *event) { return event->member; }
 GVariant *scbus_event_body(ScEvent *event) { return event->body; }
 
-void scbus_reply(ScEvent *event, GVariant *body) {
-    g_dbus_method_invocation_return_value(g_steal_pointer(&event->invocation), body);
+int scbus_dup_fd(int fd) { return fcntl(fd, F_DUPFD_CLOEXEC, 0); }
+
+int scbus_supports_fds(ScBus *bus) {
+    return (g_dbus_connection_get_capabilities(bus->bus) &
+            G_DBUS_CAPABILITY_FLAGS_UNIX_FD_PASSING) != 0;
+}
+
+GUnixFDList *scbus_event_fds(ScEvent *event) {
+    GDBusMessage *message = g_dbus_method_invocation_get_message(event->invocation);
+    GUnixFDList *fds = g_dbus_message_get_unix_fd_list(message);
+    return fds ? g_object_ref(fds) : NULL;
+}
+
+void scbus_reply(ScEvent *event, GVariant *body, GUnixFDList *fds) {
+    g_dbus_method_invocation_return_value_with_unix_fd_list(
+        g_steal_pointer(&event->invocation), body, fds);
 }
 
 void scbus_error(ScEvent *event, const char *name, const char *message) {
@@ -210,10 +270,11 @@ void scbus_error(ScEvent *event, const char *name, const char *message) {
 
 GVariant *scbus_call(ScBus *bus, const char *destination, const char *path,
         const char *interface, const char *member, GVariant *body, int timeout,
-        char **message, char **name) {
+        char **message, char **name, GUnixFDList *outgoing, GUnixFDList **incoming) {
     GError *error = NULL;
-    GVariant *reply = g_dbus_connection_call_sync(bus->bus, destination, path,
-        interface, member, body, NULL, G_DBUS_CALL_FLAGS_NONE, timeout, NULL, &error);
+    GVariant *reply = g_dbus_connection_call_with_unix_fd_list_sync(
+        bus->bus, destination, path, interface, member, body, NULL,
+        G_DBUS_CALL_FLAGS_NONE, timeout, outgoing, incoming, NULL, &error);
     report(error, message, name);
     return reply;
 }

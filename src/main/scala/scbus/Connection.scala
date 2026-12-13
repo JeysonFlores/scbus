@@ -17,6 +17,14 @@ import zio.{
 
 trait Registration extends AutoCloseable
 
+enum NameEvent:
+  case Appeared(owner: UniqueName)
+  case Vanished
+
+enum DisconnectReason:
+  case LocalClose
+  case ConnectionLost
+
 /** Opens connections that close with the application's ZIO scope. */
 final class DBusApplication private[scbus] (
     runtime: Runtime[Any],
@@ -112,6 +120,9 @@ final class Connection private (
   private var open = true
   private val exports = mutable.Map.empty[(String, String), Export]
   private val subscriptions = mutable.Map.empty[CUnsignedInt, Listener[?]]
+  private val watches = mutable.Map.empty[CUnsignedInt, Listener[String]]
+  private val disconnectHandlers =
+    mutable.Map.empty[AnyRef, DisconnectReason => Unit]
   private val names = mutable.Set.empty[String]
   private val timeoutMillis = 5000
   private val daemon = ObjectAddress(
@@ -126,8 +137,11 @@ final class Connection private (
       token: AnyRef
   )
 
-  private final class Listener[A](signal: Signal[A], callback: A => Unit)
-      extends Registration:
+  private final class Listener[A](
+      signal: Signal[A],
+      callback: A => Unit,
+      watch: Boolean = false
+  ) extends Registration:
     private val pending = mutable.Queue.empty[A]
     private var active = true
     private var draining = false
@@ -172,7 +186,10 @@ final class Connection private (
     def close(): Unit =
       this.deactivate()
       Connection.this.gate.synchronized {
-        if Connection.this.subscriptions
+        if this.watch then
+          if Connection.this.watches.remove(this.id).isDefined then
+            Native.g_bus_unwatch_name(this.id)
+        else if Connection.this.subscriptions
             .remove(this.id)
             .isDefined && Connection.this.open
         then Native.scbus_unsubscribe(Connection.this.handle, this.id)
@@ -256,7 +273,13 @@ final class Connection private (
     val event = Native.scbus_poll(this.handle)
     if event != null then
       val subscription = Native.scbus_event_subscription(event)
-      if subscription != 0.toUInt then
+      if Native.scbus_event_is_watch(event) != 0 then
+        try
+          this.gate
+            .synchronized(this.watches.get(subscription))
+            .foreach(_.offer(Native.scbus_event_body(event)))
+        finally Native.scbus_event_free(event)
+      else if subscription != 0.toUInt then
         try
           this.gate
             .synchronized(this.subscriptions.get(subscription))
@@ -272,8 +295,11 @@ final class Connection private (
               .flatMap(this.dispatch)
           )
         )
+    else if Native.scbus_closed(this.handle) != 0 then
+      this.shutdown(DisconnectReason.ConnectionLost)
 
   private def dispatch(event: Handle): ZIO[Any, Nothing, Unit] =
+    var lists: MessageFDs = null
     ZIO
       .attempt {
         val path = text(Native.scbus_event_path(event))
@@ -297,7 +323,7 @@ final class Connection private (
         if isPropertyCall then
           ZIO.attemptBlocking(this.propertyCall(entry, member, body))
         else
-          entry.definition.methods
+          val method = entry.definition.methods
             .find(_.name == member)
             .getOrElse(
               throw DBusException(
@@ -305,17 +331,36 @@ final class Connection private (
                   .Remote("org.freedesktop.DBus.Error.UnknownMethod", member)
               )
             )
-            .invoke(
-              entry.service,
-              UniqueName.literal(text(Native.scbus_event_sender(event))),
-              body
-            )
+          if method.input.signature.contains('h') || method.output.signature
+              .contains('h')
+          then
+            if !this.supportsUnixFileDescriptors then
+              throw DBusException(
+                DBusError.Transport("UnixFD passing was not negotiated")
+              )
+            lists = new MessageFDs(Native.scbus_event_fds(event), server = true)
+          method.invoke(
+            entry.service,
+            UniqueName.literal(text(Native.scbus_event_sender(event))),
+            body,
+            lists
+          )
       }
       .flatten
       .foldZIO(
         error => ZIO.succeed(this.replyError(event, error)),
-        body => ZIO.succeed(release(body)(Native.scbus_reply(event, _)))
+        body =>
+          ZIO.succeed(
+            release(body)(value =>
+              Native.scbus_reply(
+                event,
+                value,
+                if lists == null then null else lists.outgoing
+              )
+            )
+          )
       )
+      .ensuring(ZIO.succeed { if lists != null then lists.close() })
 
   private def replyError(event: Handle, error: Throwable): Unit =
     val (name, message) = error match
@@ -390,6 +435,42 @@ final class Connection private (
         throw DBusException(
           DBusError.Remote("org.freedesktop.DBus.Error.UnknownMethod", member)
         )
+
+  /** Delivers the initial owner (or Vanished), then ordered ownership changes.
+    */
+  def watchName(
+      name: WellKnownName
+  )(callback: NameEvent => Unit): Registration =
+    this.gate.synchronized {
+      this.requireOpen()
+      val listener = new Listener[String](
+        Signal[String]("NameOwnerChanged"),
+        owner =>
+          callback(
+            if owner.isEmpty then NameEvent.Vanished
+            else NameEvent.Appeared(UniqueName.literal(owner))
+          ),
+        watch = true
+      )
+      listener.id = Zone {
+        Native.scbus_watch(this.handle, cstring(name.value))
+      }
+      this.watches(listener.id) = listener
+      listener
+    }
+
+  /** Invoked once, outside the connection lock, on local close or bus loss. */
+  def onDisconnected(callback: DisconnectReason => Unit): Registration =
+    this.gate.synchronized {
+      this.requireOpen()
+      val key = new Object
+      this.disconnectHandlers(key) = callback
+      new Registration:
+        def close(): Unit = Connection.this.gate.synchronized {
+          Connection.this.disconnectHandlers.remove(key)
+          ()
+        }
+    }
 
   def claimName(name: WellKnownName): Registration =
     this.gate.synchronized {
@@ -688,7 +769,11 @@ final class Connection private (
           case None => ()
     }
 
-  def supportsUnixFileDescriptors: Boolean = false
+  /** True when this connection negotiated Unix FD transport for typed methods.
+    */
+  def supportsUnixFileDescriptors: Boolean = this.gate.synchronized {
+    this.open && Native.scbus_supports_fds(this.handle) != 0
+  }
 
   def call[In, Out](
       address: ObjectAddress,
@@ -700,19 +785,33 @@ final class Connection private (
   ): Out =
     Names.interface(interface)
     Names.member(method)
-    release(input.encode(value)) { body =>
-      DecodingFailure.expose(
-        release(this.callNative(address, interface, method, body))(
-          output.decode
-        )
-      )
-    }
+    val lists =
+      if input.signature.contains('h') || output.signature.contains('h') then
+        if !this.supportsUnixFileDescriptors then
+          throw DBusException(
+            DBusError.Transport("UnixFD passing was not negotiated")
+          )
+        new MessageFDs(null)
+      else null
+    try
+      release(MessageFDs.usingLists(lists)(input.encode(value))) { body =>
+        DecodingFailure.expose {
+          release(this.callNative(address, interface, method, body, lists)) {
+            reply =>
+              val result = MessageFDs.usingLists(lists)(output.decode(reply))
+              if lists != null then lists.transfer()
+              result
+          }
+        }
+      }
+    finally if lists != null then lists.close()
 
   private def callNative(
       address: ObjectAddress,
       interface: String,
       method: String,
-      body: Handle
+      body: Handle,
+      lists: MessageFDs = null
   ): Handle =
     this.withHandle { bus =>
       Zone {
@@ -720,6 +819,8 @@ final class Connection private (
         val remote = stackalloc[CString]()
         !problem = null
         !remote = null
+        val incoming = if lists == null then null else stackalloc[Handle]()
+        if incoming != null then !incoming = null
         val result = Native.scbus_call(
           bus,
           cstring(address.destination.value),
@@ -729,8 +830,11 @@ final class Connection private (
           body,
           this.timeoutMillis,
           problem,
-          remote
+          remote,
+          if lists == null then null else lists.outgoing,
+          incoming
         )
+        if lists != null then lists.incoming = !incoming
         if result == null then
           val message = take(!problem)
           val name = take(!remote)
@@ -844,9 +948,17 @@ final class Connection private (
       Arguments.one[String]
     )
 
-  override def close(): Unit = this.gate.synchronized {
-    if this.open then
+  override def close(): Unit = this.shutdown(DisconnectReason.LocalClose)
+
+  private def shutdown(reason: DisconnectReason): Unit =
+    val handlers = this.gate.synchronized {
+      if !this.open then return
       this.open = false
+      this.watches.foreach { (id, listener) =>
+        listener.deactivate()
+        Native.g_bus_unwatch_name(id)
+      }
+      this.watches.clear()
       this.subscriptions.foreach { (id, listener) =>
         listener.deactivate()
         Native.scbus_unsubscribe(this.handle, id)
@@ -859,7 +971,16 @@ final class Connection private (
       this.exports.clear()
       this.names.clear()
       Native.scbus_close(this.handle)
-  }
+      val callbacks = this.disconnectHandlers.values.toVector
+      this.disconnectHandlers.clear()
+      callbacks
+    }
+    handlers.foreach { callback =>
+      try callback(reason)
+      catch
+        case NonFatal(error) =>
+          System.err.println(s"scbus: disconnect handler failed: $error")
+    }
 
 final case class ExportBinding[A <: DBusInterface](
     service: A,

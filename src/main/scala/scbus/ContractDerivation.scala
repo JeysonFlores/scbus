@@ -53,7 +53,7 @@ private object ContractDerivation:
             TypeRepr.of[head] :: this.tupleElements(TypeRepr.of[tail])
           case _ =>
             report.errorAndAbort(
-              s"Expected a concrete signal argument tuple, found ${tpe.show}"
+              s"Expected a concrete argument tuple, found ${tpe.show}"
             )
 
   private def signalFields(using quotes: Quotes)(
@@ -413,7 +413,26 @@ private object ContractDerivation:
             s"${member.name} has no D-Bus output argument to name",
             marker.pos
           )
-        resultArguments[R]
+        TypeRepr.of[R].dealias.asType match
+          case '[DBusResults[fields]] =>
+            val elements = this.tupleElements(TypeRepr.of[fields])
+            if elements.size < 2 then
+              report.errorAndAbort(
+                "DBusResults requires at least two outputs",
+                marker.pos
+              )
+            if outName.nonEmpty then
+              report.errorAndAbort(
+                "A single out name cannot describe multiple outputs",
+                marker.pos
+              )
+            val codecs = Expr.ofSeq(elements.map(codec))
+            '{
+              Arguments
+                .results[fields & Tuple]($codecs.toVector)
+                .asInstanceOf[Arguments[R]]
+            }
+          case _ => resultArguments[R]
 
       // The transport supplies the sender, and the generated call inserts it at the declared position.
       val senderIndex = parameters.indexWhere(_._2 =:= TypeRepr.of[UniqueName])

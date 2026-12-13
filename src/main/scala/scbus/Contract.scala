@@ -199,7 +199,12 @@ final class Method[A <: DBusInterface] private[scbus] (
     private[scbus] val output: Arguments[?],
     private[scbus] val argumentNames: List[String],
     private[scbus] val outputName: Option[String],
-    private[scbus] val invoke: (A, UniqueName, Handle) => Task[Handle]
+    private[scbus] val invoke: (
+        A,
+        UniqueName,
+        Handle,
+        MessageFDs
+    ) => Task[Handle]
 )
 
 object Method:
@@ -252,11 +257,13 @@ object Method:
       output,
       argumentNames,
       outputName,
-      (service, sender, body) =>
+      (service, sender, body, lists) =>
         ZIO
-          .attempt(input.decode(body))
+          .attempt(MessageFDs.usingLists(lists)(input.decode(body)))
           .flatMap(run(service, sender, _))
-          .map(output.encode)
+          .flatMap(value =>
+            ZIO.attempt(MessageFDs.usingLists(lists)(output.encode(value)))
+          )
     )
 
 final class Property[A <: DBusInterface] private[scbus] (

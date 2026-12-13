@@ -276,7 +276,19 @@ final class Arguments[A] private[scbus] (
       )
     )
 
+/** Separate D-Bus output arguments. An ordinary tuple remains one struct. */
+final case class DBusResults[T <: Tuple](values: T)
+
 object Arguments:
+  private[scbus] def results[T <: Tuple](
+      codecs: Vector[Codec[Any]]
+  ): Arguments[DBusResults[T]] =
+    new Arguments[DBusResults[T]](
+      codecs,
+      result => result.values.productIterator.toVector,
+      values => DBusResults(Tuple.fromArray(values.toArray).asInstanceOf[T])
+    )
+
   def fields(codecs: Vector[Codec[Any]]): Arguments[Vector[Any]] =
     new Arguments(codecs, identity, identity)
 
@@ -411,7 +423,9 @@ final class Variant private (
   private[scbus] def encodeValue(): Handle =
     if this.signature.value.contains('h') then
       throw DBusException(
-        DBusError.Encoding("Unix file descriptor transfer is unavailable")
+        DBusError.Encoding(
+          "Variant snapshots cannot carry Unix file descriptors"
+        )
       )
     Zone {
       val data = if this.contents.isEmpty then null else this.contents.at(0)
@@ -435,7 +449,9 @@ object Variant:
       NativeValue.text(Native.g_variant_get_type_string(value))
     )
     if signature.value.contains('h') then
-      throw new DecodingFailure("Unix file descriptor transfer is unavailable")
+      throw new DecodingFailure(
+        "Variant snapshots cannot carry Unix file descriptors"
+      )
     // Snapshot the serialized bytes while the borrowed variant is alive.
     val size = Native.g_variant_get_size(value)
     if size > Int.MaxValue.toUSize then
