@@ -135,9 +135,9 @@ trait TodoService extends DBusInterface:
 ```
 ## Platform support
 ### Linux
-If your OS has a D-Bus implementation compatible with GLib's library, this library should work as well since uses GLib under the hood.
+This library uses GLib under the hood, this means that even if you're using a non-systemd distro like Void or Alpine, this library will still work.
 ### OSX
-This library was originally drafted in a M1 machine, so although D-Bus is not an IPC protocol designed for OSX you can still use this library when installing the following brew packages:
+This library was originally drafted in a M1 machine, so although D-Bus is not an IPC protocol designed for OSX you can still use this library due to GLib's multiplatform compatibility layer when installing the following brew packages:
 - `dbus`
 - `glib`
 - `glib-networking`
