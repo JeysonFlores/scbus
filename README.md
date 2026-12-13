@@ -93,7 +93,7 @@ trait DrawService extends DBusInterface:
   def rasterize(raster: Raster): Unit
 ``` 
 ### Scala Enums
-Native Scala enums are supported in two ways, as long as they're simple enums. They're parsed / loaded as strings (DBus signature `s`) and their value is the name itself.
+Native Scala enums are supported in two ways, as long as they're simple enums. They're parsed / loaded as strings (DBus signature `s`) and their value is the name itself in snake_case.
 #### as DBus properties
 ``` scala
 enum ConnectionType: /* The enum doesn't need to derive anything */
@@ -119,7 +119,7 @@ trait TransportService extends DBusInterface:
 
   final val changed = DBusSignal[Tuple1[Transport]](args = Array("mode"))
 ```
-Values must match the generated snake_case names exactly (`http_server`, `bluetooth`, or `usb`). Derivation rejects parameterized enums, cases with payloads, and duplicated names at compile time.
+Derivation rejects parameterized enums, cases with payloads, and duplicated names at compile time.
 ### DBus array and dicts mapped to Scala Map & Vector types
 ``` scala
 final case class Task(title: String, body: String, deadline: UInt32) derives Codec /* dedaline as a Unix timestamp */
