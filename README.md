@@ -61,6 +61,7 @@ The setting applies to all session and system connections opened by that applica
 and daemon fibers started by handlers retain their own ZIO tracking settings.
 If you extend `DBusApp`, use `override protected def allowZIODebug: Boolean = true`.
 
+However, I strongly suggest to keep this flag in `false` in the release version of an application. 
 ## Features & Examples
 ### Interface definition based on Traits
 ```scala
