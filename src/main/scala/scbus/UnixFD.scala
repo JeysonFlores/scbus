@@ -37,6 +37,8 @@ object UnixFD:
 
   given Codec[UnixFD] with
     val signature = "h"
+    override def closeResult(value: UnixFD): Unit =
+      if value != null then value.close()
     def encode(value: UnixFD): Handle = value.synchronized {
       val context = MessageFDs.current
       if context == null then

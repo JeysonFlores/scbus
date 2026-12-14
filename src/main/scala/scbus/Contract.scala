@@ -263,7 +263,15 @@ object Method:
           .attempt(MessageFDs.usingLists(lists)(input.decode(body)))
           .flatMap(run(service, sender, _))
           .flatMap(value =>
-            ZIO.attempt(MessageFDs.usingLists(lists)(output.encode(value)))
+            ZIO.attempt {
+              try MessageFDs.usingLists(lists)(output.encode(value))
+              catch
+                case scala.util.control.NonFatal(error) =>
+                  // Already visited wrappers are safe to close again at dispatch cleanup.
+                  if MessageFDs.possible(output.signature) then
+                    output.closeResult(value)
+                  throw error
+            }
           )
     )
 

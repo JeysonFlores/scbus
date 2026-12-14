@@ -13,6 +13,9 @@ trait TestFeatures extends DBusInterface:
   @DBusMethod def echo(fds: Vector[UnixFD]): Task[DBusResults[(UnixFD, Int)]]
   @DBusMethod def reject(fd: UnixFD): Unit
   @DBusMethod def invalidError(): Unit
+  @DBusMethod def brokenReply(fd: UnixFD): DBusResults[
+    (UnixFD, String, Vector[Map[String, (UnixFD, Variant)]])
+  ]
   @DBusMethod def relay(value: Variant): Variant
   @DBusProperty(access = PropertyAccess.ReadWrite)
   def writer: UnixFD
@@ -61,6 +64,43 @@ object BusFeaturesTest extends ZIOAppDefault:
       throw DBusException(DBusError.Remote("org.example.Rejected", "rejected"))
     def invalidError(): Unit =
       throw DBusException(DBusError.Remote("BadName", "invalid name"))
+    def brokenReply(fd: UnixFD) =
+      val nested = Vector(Map("later" -> (fd.duplicate(), Variant(fd))))
+      DBusResults((fd.duplicate(), "invalid\u0000string", nested))
+
+  private def checkDuplicateKeys(writer: UnixFD): Unit =
+    // Build the wire dictionary directly since a Scala Map cannot repeat keys.
+    MessageFDs.scoped() { lists =>
+      val index = lists.append(writer)
+      for descriptorKey <- Vector(false, true) do
+        val signature = if descriptorKey then "a{hh}" else "a{sh}"
+        val dictionary = NativeValue.build(signature) { builder =>
+          for _ <- 1 to 2 do
+            val key =
+              if descriptorKey then
+                Native.g_variant_ref_sink(Native.g_variant_new_handle(index))
+              else summon[Codec[String]].encode("same")
+            NativeValue.release(key) { k =>
+              Native.g_variant_builder_add_value(
+                builder,
+                Native.g_variant_new_dict_entry(k, Native.g_variant_new_handle(index))
+              )
+            }
+        }
+        NativeValue.release(dictionary) { body =>
+          MessageFDs.scoped(Native.g_object_ref(lists.outgoing)) { incoming =>
+            val snapshot = MessageFDs.usingLists(incoming)(Variant.fromNative(body))
+            try
+              if descriptorKey then snapshot.as[Map[UnixFD, UnixFD]]
+              else snapshot.as[Map[String, UnixFD]]
+              assert(false, "Accepted duplicate dictionary keys")
+            catch
+              case e: DBusException =>
+                assert(e.error == DBusError.Decoding("Duplicate dictionary key"))
+            finally snapshot.close()
+          }
+        }
+    }
 
   private def checkArguments(client: Connection, address: ObjectAddress): Unit =
     def expectEncoding(operation: => Any): Unit =
@@ -138,6 +178,15 @@ object BusFeaturesTest extends ZIOAppDefault:
     val readEnd = UnixFD.adopt(pipe(0))
     val writeEnd = UnixFD.adopt(pipe(1))
     try {
+      this.checkDuplicateKeys(writeEnd)
+      try
+        proxy.brokenReply(writeEnd)
+        assert(false, "Expected reply encoding to fail")
+      catch
+        case e: DBusException =>
+          e.error match
+            case DBusError.Remote(_, message) => assert(message.contains("NUL"))
+            case _ => throw e
       try
         proxy.reject(writeEnd)
         assert(false)

@@ -84,6 +84,9 @@ trait Codec[A]:
   private[scbus] def encode(value: A): Handle
   private[scbus] def decode(value: Handle): A
 
+  // A failed reply may contain resources the encoder never reached.
+  private[scbus] def closeResult(value: A): Unit = ()
+
   private[scbus] final def read(value: Handle): A =
     NativeValue.checkType(value, this.signature)
     try this.decode(value)
@@ -113,6 +116,8 @@ object Codec:
       val signature = Signature.literal(s"(${arguments.signature})").value
       def encode(value: A): Handle = arguments.encode(value)
       def decode(value: Handle): A = arguments.decodeFields(value)
+      override def closeResult(value: A): Unit =
+        if value != null then arguments.closeResult(value)
 
   private def scalar[A](code: String)(construct: A => Handle)(
       get: Handle => A
@@ -197,9 +202,15 @@ object Codec:
       }
     def decode(value: Handle): Vector[A] =
       NativeValue.mapChildren(value)(this.item.read)
+    override def closeResult(values: Vector[A]): Unit =
+      if values != null then values.foreach(this.item.closeResult)
 
   given [A, B](using first: Codec[A], second: Codec[B]): Codec[(A, B)] with
     val signature = s"(${this.first.signature}${this.second.signature})"
+    override def closeResult(value: (A, B)): Unit =
+      if value != null then
+        this.first.closeResult(value._1)
+        this.second.closeResult(value._2)
     def encode(value: (A, B)): Handle =
       NativeValue.tuple(2)(index =>
         if index == 0 then this.first.encode(value._1)
@@ -234,17 +245,33 @@ object Codec:
           }
         }
       }
+    override def closeResult(values: Map[K, V]): Unit =
+      if values != null then
+        values.foreach { (k, v) =>
+          this.key.closeResult(k)
+          this.item.closeResult(v)
+        }
     def decode(value: Handle): Map[K, V] =
-      val result = Map.newBuilder[K, V]
+      var result = Map.empty[K, V]
+      // Decoding the same handle twice creates distinct UnixFD wrappers.
+      val handles =
+        if this.key.signature == "h" then scala.collection.mutable.Set.empty[Int]
+        else null
       val size = Native.g_variant_n_children(value).toInt
       var index = 0
       while index < size do
         NativeValue.child(value, index) { entry =>
-          result += NativeValue.child(entry, 0)(this.key.read) ->
-            NativeValue.child(entry, 1)(this.item.read)
+          val key = NativeValue.child(entry, 0) { raw =>
+            if handles != null && !handles.add(Native.g_variant_get_handle(raw))
+            then throw new DecodingFailure("Duplicate dictionary key")
+            this.key.read(raw)
+          }
+          if result.contains(key) then
+            throw new DecodingFailure("Duplicate dictionary key")
+          result = result.updated(key, NativeValue.child(entry, 1)(this.item.read))
         }
         index += 1
-      result.result()
+      result
 
   private[scbus] def untyped[A](codec: Codec[A]): Codec[Any] =
     codec.asInstanceOf[Codec[Any]]
@@ -260,6 +287,12 @@ final class Arguments[A] private[scbus] (
   private lazy val fieldsSignature = this.codecs.map(_.signature).mkString
   def signature: String = this.fieldsSignature
   private lazy val expected = s"(${this.signature})"
+
+  private[scbus] def closeResult(value: A): Unit =
+    if value != null then
+      this.codecs.iterator.zip(this.unpack(value).iterator).foreach {
+        (codec, field) => codec.closeResult(field)
+      }
 
   private[scbus] def encode(value: A): Handle =
     val fields = this.unpack(value)
@@ -549,6 +582,8 @@ object Variant:
 
   given Codec[Variant] with
     val signature = "v"
+    override def closeResult(value: Variant): Unit =
+      if value != null then value.close()
     def encode(value: Variant): Handle =
       NativeValue.release(value.encodeValue())(child =>
         Native.g_variant_ref_sink(Native.g_variant_new_variant(child))
