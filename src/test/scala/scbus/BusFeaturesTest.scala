@@ -83,20 +83,26 @@ object BusFeaturesTest extends ZIOAppDefault:
             NativeValue.release(key) { k =>
               Native.g_variant_builder_add_value(
                 builder,
-                Native.g_variant_new_dict_entry(k, Native.g_variant_new_handle(index))
+                Native.g_variant_new_dict_entry(
+                  k,
+                  Native.g_variant_new_handle(index)
+                )
               )
             }
         }
         NativeValue.release(dictionary) { body =>
           MessageFDs.scoped(Native.g_object_ref(lists.outgoing)) { incoming =>
-            val snapshot = MessageFDs.usingLists(incoming)(Variant.fromNative(body))
+            val snapshot =
+              MessageFDs.usingLists(incoming)(Variant.fromNative(body))
             try
               if descriptorKey then snapshot.as[Map[UnixFD, UnixFD]]
               else snapshot.as[Map[String, UnixFD]]
               assert(false, "Accepted duplicate dictionary keys")
             catch
               case e: DBusException =>
-                assert(e.error == DBusError.Decoding("Duplicate dictionary key"))
+                assert(
+                  e.error == DBusError.Decoding("Duplicate dictionary key")
+                )
             finally snapshot.close()
           }
         }
@@ -108,7 +114,8 @@ object BusFeaturesTest extends ZIOAppDefault:
         operation
         assert(false, "Expected a local encoding error")
       catch
-        case e: DBusException => assert(e.error.isInstanceOf[DBusError.Encoding])
+        case e: DBusException =>
+          assert(e.error.isInstanceOf[DBusError.Encoding])
 
     val fields = Arguments.fields(Vector(Codec.untyped(summon[Codec[Int]])))
     for values <- Vector(Vector.empty[Int], Vector(1, 2)) do
@@ -186,7 +193,7 @@ object BusFeaturesTest extends ZIOAppDefault:
         case e: DBusException =>
           e.error match
             case DBusError.Remote(_, message) => assert(message.contains("NUL"))
-            case _ => throw e
+            case _                            => throw e
       try
         proxy.reject(writeEnd)
         assert(false)

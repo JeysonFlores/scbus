@@ -255,7 +255,8 @@ object Codec:
       var result = Map.empty[K, V]
       // Decoding the same handle twice creates distinct UnixFD wrappers.
       val handles =
-        if this.key.signature == "h" then scala.collection.mutable.Set.empty[Int]
+        if this.key.signature == "h" then
+          scala.collection.mutable.Set.empty[Int]
         else null
       val size = Native.g_variant_n_children(value).toInt
       var index = 0
@@ -268,7 +269,8 @@ object Codec:
           }
           if result.contains(key) then
             throw new DecodingFailure("Duplicate dictionary key")
-          result = result.updated(key, NativeValue.child(entry, 1)(this.item.read))
+          result =
+            result.updated(key, NativeValue.child(entry, 1)(this.item.read))
         }
         index += 1
       result
@@ -418,7 +420,10 @@ object Signature:
   private[scbus] val basic = "ybnqiuxtdsogh"
 
   def literal(value: String): Signature =
-    require(value.length <= maxBytes, "D-Bus signatures are limited to 255 bytes")
+    require(
+      value.length <= maxBytes,
+      "D-Bus signatures are limited to 255 bytes"
+    )
     this.validate(value)
     new Signature(value)
 

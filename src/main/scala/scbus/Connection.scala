@@ -960,7 +960,7 @@ final class Connection private (
     Names.member(method)
     // Each argument contributes at least one ASCII byte to the wire signature.
     if arguments.size > Signature.maxBytes ||
-        arguments.iterator.map(_.signature.value.length).sum > Signature.maxBytes
+      arguments.iterator.map(_.signature.value.length).sum > Signature.maxBytes
     then
       throw DBusException(
         DBusError.Encoding("D-Bus signatures are limited to 255 bytes")
