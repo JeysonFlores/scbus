@@ -17,6 +17,14 @@ import zio.{
 
 trait Registration extends AutoCloseable
 
+enum NameEvent:
+  case Appeared(owner: UniqueName)
+  case Vanished
+
+enum DisconnectReason:
+  case LocalClose
+  case ConnectionLost
+
 /** Opens connections that close with the application's ZIO scope. */
 final class DBusApplication private[scbus] (
     runtime: Runtime[Any],
@@ -112,6 +120,9 @@ final class Connection private (
   private var open = true
   private val exports = mutable.Map.empty[(String, String), Export]
   private val subscriptions = mutable.Map.empty[CUnsignedInt, Listener[?]]
+  private val watches = mutable.Map.empty[CUnsignedInt, Listener[String]]
+  private val disconnectHandlers =
+    mutable.Map.empty[AnyRef, DisconnectReason => Unit]
   private val names = mutable.Set.empty[String]
   private val timeoutMillis = 5000
   private val daemon = ObjectAddress(
@@ -126,38 +137,54 @@ final class Connection private (
       token: AnyRef
   )
 
-  private final class Listener[A](signal: Signal[A], callback: A => Unit)
-      extends Registration:
-    private val pending = mutable.Queue.empty[A]
+  private final class Listener[A](
+      signal: Signal[A],
+      callback: A => Unit,
+      watch: Boolean = false
+  ) extends Registration:
+    private val pending = mutable.Queue.empty[(A, MessageFDs)]
     private var active = true
     private var draining = false
     var id: CUnsignedInt = 0.toUInt
 
-    def offer(body: Handle): Unit =
-      val value = this.signal.arguments.decode(body)
-      this.synchronized {
-        if this.active then
-          if this.pending.size >= 1024 then
-            System.err.println(
-              s"scbus: signal subscription overflow for ${this.signal.name}; dropping event"
-            )
-          else this.pending.enqueue(value)
-          if !this.draining && this.pending.nonEmpty then
-            this.draining = true
-            Connection.this.fork(ZIO.attemptBlocking(this.drain()).ignore)
-      }
+    def offer(event: Handle): Unit =
+      val incoming = Native.scbus_event_fds(event)
+      val lists = if incoming == null then null else new MessageFDs(incoming)
+      var queued = false
+      try
+        val value = MessageFDs.usingLists(lists)(
+          this.signal.arguments.decode(Native.scbus_event_body(event))
+        )
+        // Queue only decoded resources, not the entire sender's FD list.
+        if lists != null then lists.releaseIncoming()
+        this.synchronized {
+          if this.active then
+            if this.pending.size >= 1024 then
+              System.err.println(
+                s"scbus: signal subscription overflow for ${this.signal.name}; dropping event"
+              )
+            else
+              this.pending.enqueue((value, lists))
+              queued = true
+            if !this.draining && this.pending.nonEmpty then
+              this.draining = true
+              Connection.this.fork(ZIO.attemptBlocking(this.drain()).ignore)
+        }
+      finally if !queued && lists != null then lists.close()
 
     private def drain(): Unit =
       var next = this.takeNext()
       while next.nonEmpty do
-        try this.callback(next.get)
+        val (value, lists) = next.get
+        try this.callback(value)
         catch
           case NonFatal(error) =>
             System.err.println(s"scbus: signal handler failed: $error")
+        finally if lists != null then lists.close()
         next = this.takeNext()
 
     // Reset the drain flag under the same lock as enqueue so an arrival can start a new drain.
-    private def takeNext(): Option[A] = this.synchronized {
+    private def takeNext(): Option[(A, MessageFDs)] = this.synchronized {
       if this.active && this.pending.nonEmpty then Some(this.pending.dequeue())
       else
         this.draining = false
@@ -166,13 +193,17 @@ final class Connection private (
 
     def deactivate(): Unit = this.synchronized {
       this.active = false
+      this.pending.foreach { (_, lists) => if lists != null then lists.close() }
       this.pending.clear()
     }
 
     def close(): Unit =
       this.deactivate()
       Connection.this.gate.synchronized {
-        if Connection.this.subscriptions
+        if this.watch then
+          if Connection.this.watches.remove(this.id).isDefined then
+            Native.g_bus_unwatch_name(this.id)
+        else if Connection.this.subscriptions
             .remove(this.id)
             .isDefined && Connection.this.open
         then Native.scbus_unsubscribe(Connection.this.handle, this.id)
@@ -256,11 +287,14 @@ final class Connection private (
     val event = Native.scbus_poll(this.handle)
     if event != null then
       val subscription = Native.scbus_event_subscription(event)
-      if subscription != 0.toUInt then
+      val isWatch = Native.scbus_event_is_watch(event) != 0
+      if isWatch || subscription != 0.toUInt then
         try
-          this.gate
-            .synchronized(this.subscriptions.get(subscription))
-            .foreach(_.offer(Native.scbus_event_body(event)))
+          val listener = this.gate.synchronized {
+            if isWatch then this.watches.get(subscription)
+            else this.subscriptions.get(subscription)
+          }
+          listener.foreach(_.offer(event))
         finally Native.scbus_event_free(event)
       else
         this.forkDispatch(
@@ -272,8 +306,11 @@ final class Connection private (
               .flatMap(this.dispatch)
           )
         )
+    else if Native.scbus_closed(this.handle) != 0 then
+      this.shutdown(DisconnectReason.ConnectionLost)
 
   private def dispatch(event: Handle): ZIO[Any, Nothing, Unit] =
+    var lists: MessageFDs = null
     ZIO
       .attempt {
         val path = text(Native.scbus_event_path(event))
@@ -295,9 +332,10 @@ final class Connection private (
             )
           )
         if isPropertyCall then
-          ZIO.attemptBlocking(this.propertyCall(entry, member, body))
+          lists = new MessageFDs(Native.scbus_event_fds(event))
+          ZIO.attemptBlocking(this.propertyCall(entry, member, body, lists))
         else
-          entry.definition.methods
+          val method = entry.definition.methods
             .find(_.name == member)
             .getOrElse(
               throw DBusException(
@@ -305,17 +343,37 @@ final class Connection private (
                   .Remote("org.freedesktop.DBus.Error.UnknownMethod", member)
               )
             )
-            .invoke(
-              entry.service,
-              UniqueName.literal(text(Native.scbus_event_sender(event))),
-              body
+          if MessageFDs.possible(method.input.signature) || MessageFDs.possible(
+              method.output.signature
             )
+          then
+            lists = new MessageFDs(Native.scbus_event_fds(event), server = true)
+          method.invoke(
+            entry.service,
+            UniqueName.literal(text(Native.scbus_event_sender(event))),
+            body,
+            lists
+          )
       }
       .flatten
       .foldZIO(
         error => ZIO.succeed(this.replyError(event, error)),
-        body => ZIO.succeed(release(body)(Native.scbus_reply(event, _)))
+        body =>
+          ZIO.succeed {
+            release(body) { value =>
+              val outgoing = if lists == null then null else lists.outgoing
+              if outgoing != null && !this.supportsUnixFileDescriptors then
+                this.replyError(
+                  event,
+                  DBusException(
+                    DBusError.Transport("UnixFD passing was not negotiated")
+                  )
+                )
+              else Native.scbus_reply(event, value, outgoing)
+            }
+          }
       )
+      .ensuring(ZIO.succeed { if lists != null then lists.close() })
 
   private def replyError(event: Handle, error: Throwable): Unit =
     val (name, message) = error match
@@ -335,15 +393,19 @@ final class Connection private (
     Zone {
       Native.scbus_error(
         event,
-        cstring(Names.interface(name)),
-        cstring(message.replace('\u0000', ' '))
+        cstring(
+          if Names.validInterface(name) then name
+          else "org.freedesktop.DBus.Error.Failed"
+        ),
+        cstring(Option(message).getOrElse("").replace('\u0000', ' '))
       )
     }
 
   private def propertyCall(
       entry: Export,
       member: String,
-      body: Handle
+      body: Handle,
+      lists: MessageFDs
   ): Handle =
     def property: Property[DBusInterface] =
       val name = child(body, 1)(summon[Codec[String]].read)
@@ -357,16 +419,19 @@ final class Connection private (
       case "Get" =>
         val field = property
         val value = field.get.get.apply(entry.service)
-        release(field.codec.encode(value)) { encoded =>
-          tuple(1)(_ =>
-            Native.g_variant_ref_sink(Native.g_variant_new_variant(encoded))
-          )
+        release(MessageFDs.usingLists(lists)(field.codec.encode(value))) {
+          encoded =>
+            tuple(1)(_ =>
+              Native.g_variant_ref_sink(Native.g_variant_new_variant(encoded))
+            )
         }
       case "Set" =>
         val field = property
         child(body, 2) { variant =>
           child(variant, 0) { value =>
-            field.set.get.apply(entry.service, field.codec.read(value))
+            val decoded = MessageFDs.usingLists(lists)(field.codec.read(value))
+            field.set.get.apply(entry.service, decoded)
+            lists.transfer()
           }
         }
         Arguments.empty.encode(())
@@ -375,10 +440,12 @@ final class Connection private (
         try
           entry.definition.properties.foreach { field =>
             field.get.foreach { getter =>
-              release(field.codec.encode(getter(entry.service))) { encoded =>
-                Zone {
-                  Native.scbus_dict_add(builder, cstring(field.name), encoded)
-                }
+              val value = getter(entry.service)
+              release(MessageFDs.usingLists(lists)(field.codec.encode(value))) {
+                encoded =>
+                  Zone {
+                    Native.scbus_dict_add(builder, cstring(field.name), encoded)
+                  }
               }
             }
           }
@@ -390,6 +457,42 @@ final class Connection private (
         throw DBusException(
           DBusError.Remote("org.freedesktop.DBus.Error.UnknownMethod", member)
         )
+
+  /** Delivers the initial owner (or Vanished), then ordered ownership changes.
+    */
+  def watchName(
+      name: WellKnownName
+  )(callback: NameEvent => Unit): Registration =
+    this.gate.synchronized {
+      this.requireOpen()
+      val listener = new Listener[String](
+        Signal[String]("NameOwnerChanged"),
+        owner =>
+          callback(
+            if owner.isEmpty then NameEvent.Vanished
+            else NameEvent.Appeared(UniqueName.literal(owner))
+          ),
+        watch = true
+      )
+      listener.id = Zone {
+        Native.scbus_watch(this.handle, cstring(name.value))
+      }
+      this.watches(listener.id) = listener
+      listener
+    }
+
+  /** Invoked once, outside the connection lock, on local close or bus loss. */
+  def onDisconnected(callback: DisconnectReason => Unit): Registration =
+    this.gate.synchronized {
+      this.requireOpen()
+      val key = new Object
+      this.disconnectHandlers(key) = callback
+      new Registration:
+        def close(): Unit = Connection.this.gate.synchronized {
+          Connection.this.disconnectHandlers.remove(key)
+          ()
+        }
+    }
 
   def claimName(name: WellKnownName): Registration =
     this.gate.synchronized {
@@ -413,22 +516,24 @@ final class Connection private (
       this.names += name.value
     }
     new Registration:
+      private var closed = false
+
       def close(): Unit = Connection.this.gate.synchronized {
-        if Connection.this.names.remove(
-            name.value
-          ) && Connection.this.open && Native.scbus_closed(
-            Connection.this.handle
-          ) == 0
-        then
-          Connection.this.call(
-            Connection.this.daemon,
-            "org.freedesktop.DBus",
-            "ReleaseName",
-            Arguments.one[String],
-            name.value,
-            Arguments.one[UInt32]
-          )
-          ()
+        if !closed && Connection.this.names.remove(name.value) then
+          closed = true
+          if Connection.this.open && Native.scbus_closed(
+              Connection.this.handle
+            ) == 0
+          then
+            Connection.this.call(
+              Connection.this.daemon,
+              "org.freedesktop.DBus",
+              "ReleaseName",
+              Arguments.one[String],
+              name.value,
+              Arguments.one[UInt32]
+            )
+            ()
       }
 
   def `export`[A <: DBusInterface](path: ObjectPath, service: A)(using
@@ -574,7 +679,8 @@ final class Connection private (
 
   /** Delivers signals in order for this subscription. A full queue drops new
     * arrivals. Closing discards queued signals and lets an in-flight callback
-    * finish.
+    * finish. Descriptors and variants are borrowed for the callback. Duplicate
+    * them before retaining them.
     */
   def subscribe[A](
       address: ObjectAddress,
@@ -605,21 +711,29 @@ final class Connection private (
   ): Unit =
     val arguments = signal.arguments.asInstanceOf[Arguments[Any]]
     try
-      release(arguments.encode(value)) { body =>
-        this.withHandle { bus =>
-          Zone {
-            val problem = stackalloc[CString]()
-            !problem = null
-            val sent = Native.scbus_emit(
-              bus,
-              cstring(path.value),
-              cstring(interface),
-              cstring(signal.name),
-              body,
-              problem
-            )
-            if sent == 0 then
-              throw DBusException(DBusError.Transport(take(!problem)))
+      MessageFDs.scoped() { lists =>
+        release(MessageFDs.usingLists(lists)(arguments.encode(value))) { body =>
+          this.withHandle { bus =>
+            Zone {
+              val problem = stackalloc[CString]()
+              !problem = null
+              if lists.outgoing != null && Native.scbus_supports_fds(bus) == 0
+              then
+                throw DBusException(
+                  DBusError.Transport("UnixFD passing was not negotiated")
+                )
+              val sent = Native.scbus_emit(
+                bus,
+                cstring(path.value),
+                cstring(interface),
+                cstring(signal.name),
+                body,
+                lists.outgoing,
+                problem
+              )
+              if sent == 0 then
+                throw DBusException(DBusError.Transport(take(!problem)))
+            }
           }
         }
       }
@@ -646,12 +760,14 @@ final class Connection private (
           )
         }
         val value = Variant(getter(service))(using property.codec)
-        this.emitSignal(
-          path,
-          standard,
-          signal,
-          Vector(interface, Map(property.name -> value), Vector.empty[String])
-        )
+        try
+          this.emitSignal(
+            path,
+            standard,
+            signal,
+            Vector(interface, Map(property.name -> value), Vector.empty[String])
+          )
+        finally value.close()
       case ChangePolicy.Invalidates =>
         this.emitSignal(
           path,
@@ -666,7 +782,8 @@ final class Connection private (
         )
 
   /** Observes change notifications for a property. An invalidation tells the
-    * caller to fetch the value again if needed.
+    * caller to fetch the value again if needed. Duplicate borrowed descriptors
+    * and variants to retain them after the callback.
     */
   def observeProperty[A: Codec](
       address: ObjectAddress,
@@ -682,13 +799,20 @@ final class Connection private (
         val updated = arguments(1).asInstanceOf[Map[String, Variant]]
         val invalidated = arguments(2).asInstanceOf[Vector[String]]
         updated.get(property) match
-          case Some(value) => callback(PropertyChange.Updated(value.as[A]))
+          case Some(value) =>
+            value.decode(summon[Codec[A]], transfer = false)(result =>
+              callback(PropertyChange.Updated(result))
+            )
           case None if invalidated.contains(property) =>
             callback(PropertyChange.Invalidated)
           case None => ()
     }
 
-  def supportsUnixFileDescriptors: Boolean = false
+  /** True when this connection negotiated Unix FD transport.
+    */
+  def supportsUnixFileDescriptors: Boolean = this.gate.synchronized {
+    this.open && Native.scbus_supports_fds(this.handle) != 0
+  }
 
   def call[In, Out](
       address: ObjectAddress,
@@ -700,19 +824,31 @@ final class Connection private (
   ): Out =
     Names.interface(interface)
     Names.member(method)
-    release(input.encode(value)) { body =>
-      DecodingFailure.expose(
-        release(this.callNative(address, interface, method, body))(
-          output.decode
+    val lists =
+      if MessageFDs.possible(input.signature) || MessageFDs.possible(
+          output.signature
         )
-      )
-    }
+      then new MessageFDs(null)
+      else null
+    try
+      release(MessageFDs.usingLists(lists)(input.encode(value))) { body =>
+        DecodingFailure.expose {
+          release(this.callNative(address, interface, method, body, lists)) {
+            reply =>
+              val result = MessageFDs.usingLists(lists)(output.decode(reply))
+              if lists != null then lists.transfer()
+              result
+          }
+        }
+      }
+    finally if lists != null then lists.close()
 
   private def callNative(
       address: ObjectAddress,
       interface: String,
       method: String,
-      body: Handle
+      body: Handle,
+      lists: MessageFDs
   ): Handle =
     this.withHandle { bus =>
       Zone {
@@ -720,6 +856,15 @@ final class Connection private (
         val remote = stackalloc[CString]()
         !problem = null
         !remote = null
+        val incoming = if lists == null then null else stackalloc[Handle]()
+        if incoming != null then !incoming = null
+        if lists != null && lists.outgoing != null && Native.scbus_supports_fds(
+            bus
+          ) == 0
+        then
+          throw DBusException(
+            DBusError.Transport("UnixFD passing was not negotiated")
+          )
         val result = Native.scbus_call(
           bus,
           cstring(address.destination.value),
@@ -729,8 +874,11 @@ final class Connection private (
           body,
           this.timeoutMillis,
           problem,
-          remote
+          remote,
+          if lists == null then null else lists.outgoing,
+          incoming
         )
+        if lists != null then lists.incoming = !incoming
         if result == null then
           val message = take(!problem)
           val name = take(!remote)
@@ -752,23 +900,16 @@ final class Connection private (
       interface: String,
       property: String
   ): A =
-    release(Arguments.pair[String, String].encode((interface, property))) {
-      body =>
-        release(
-          this
-            .callNative(address, "org.freedesktop.DBus.Properties", "Get", body)
-        ) { result =>
-          if text(Native.g_variant_get_type_string(result)) != "(v)" then
-            throw DBusException(
-              DBusError.Decoding("Expected a property variant")
-            )
-          DecodingFailure.expose(
-            child(result, 0)(variant =>
-              child(variant, 0)(summon[Codec[A]].read)
-            )
-          )
-        }
-    }
+    val snapshot = this.call(
+      address,
+      "org.freedesktop.DBus.Properties",
+      "Get",
+      Arguments.pair[String, String],
+      (interface, property),
+      Arguments.one[Variant]
+    )
+    try snapshot.as[A]
+    finally snapshot.close()
 
   def set[A: Codec](
       address: ObjectAddress,
@@ -783,15 +924,19 @@ final class Connection private (
         Codec.untyped(summon[Codec[Variant]])
       )
     )
-    this.call(
-      address,
-      "org.freedesktop.DBus.Properties",
-      "Set",
-      fields,
-      Vector(interface, property, Variant(value)),
-      Arguments.empty
-    )
+    val snapshot = Variant(value)
+    try
+      this.call(
+        address,
+        "org.freedesktop.DBus.Properties",
+        "Set",
+        fields,
+        Vector(interface, property, snapshot),
+        Arguments.empty
+      )
+    finally snapshot.close()
 
+  /** The caller owns the returned snapshots. Close FD-bearing values. */
   def getAll(address: ObjectAddress, interface: String): Map[String, Variant] =
     this.call(
       address,
@@ -803,7 +948,7 @@ final class Connection private (
     )
 
   /** Calls a method with runtime-typed arguments. Each `Variant` contributes
-    * its contained wire type as one argument.
+    * its contained wire type as one argument. Close FD-bearing results.
     */
   def callDynamic(
       address: ObjectAddress,
@@ -813,9 +958,29 @@ final class Connection private (
   ): Vector[Variant] =
     Names.interface(interface)
     Names.member(method)
-    release(tuple(arguments.size)(i => arguments(i).encodeValue())) { body =>
-      release(this.callNative(address, interface, method, body)) { reply =>
-        DecodingFailure.expose(mapChildren(reply)(Variant.fromNative))
+    // Each argument contributes at least one ASCII byte to the wire signature.
+    if arguments.size > Signature.maxBytes ||
+      arguments.iterator.map(_.signature.value.length).sum > Signature.maxBytes
+    then
+      throw DBusException(
+        DBusError.Encoding("D-Bus signatures are limited to 255 bytes")
+      )
+    MessageFDs.scoped() { lists =>
+      release(
+        MessageFDs.usingLists(lists)(
+          tuple(arguments.size)(i => arguments(i).encodeValue())
+        )
+      ) { body =>
+        release(this.callNative(address, interface, method, body, lists)) {
+          reply =>
+            val result = DecodingFailure.expose(
+              MessageFDs.usingLists(lists)(
+                mapChildren(reply)(Variant.fromNative)
+              )
+            )
+            lists.transfer()
+            result
+        }
       }
     }
 
@@ -844,9 +1009,17 @@ final class Connection private (
       Arguments.one[String]
     )
 
-  override def close(): Unit = this.gate.synchronized {
-    if this.open then
+  override def close(): Unit = this.shutdown(DisconnectReason.LocalClose)
+
+  private def shutdown(reason: DisconnectReason): Unit =
+    val handlers = this.gate.synchronized {
+      if !this.open then return
       this.open = false
+      this.watches.foreach { (id, listener) =>
+        listener.deactivate()
+        Native.g_bus_unwatch_name(id)
+      }
+      this.watches.clear()
       this.subscriptions.foreach { (id, listener) =>
         listener.deactivate()
         Native.scbus_unsubscribe(this.handle, id)
@@ -859,7 +1032,16 @@ final class Connection private (
       this.exports.clear()
       this.names.clear()
       Native.scbus_close(this.handle)
-  }
+      val callbacks = this.disconnectHandlers.values.toVector
+      this.disconnectHandlers.clear()
+      callbacks
+    }
+    handlers.foreach { callback =>
+      try callback(reason)
+      catch
+        case NonFatal(error) =>
+          System.err.println(s"scbus: disconnect handler failed: $error")
+    }
 
 final case class ExportBinding[A <: DBusInterface](
     service: A,

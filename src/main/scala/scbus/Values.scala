@@ -84,6 +84,9 @@ trait Codec[A]:
   private[scbus] def encode(value: A): Handle
   private[scbus] def decode(value: Handle): A
 
+  // A failed reply may contain resources the encoder never reached.
+  private[scbus] def closeResult(value: A): Unit = ()
+
   private[scbus] final def read(value: Handle): A =
     NativeValue.checkType(value, this.signature)
     try this.decode(value)
@@ -113,6 +116,8 @@ object Codec:
       val signature = Signature.literal(s"(${arguments.signature})").value
       def encode(value: A): Handle = arguments.encode(value)
       def decode(value: Handle): A = arguments.decodeFields(value)
+      override def closeResult(value: A): Unit =
+        if value != null then arguments.closeResult(value)
 
   private def scalar[A](code: String)(construct: A => Handle)(
       get: Handle => A
@@ -197,9 +202,15 @@ object Codec:
       }
     def decode(value: Handle): Vector[A] =
       NativeValue.mapChildren(value)(this.item.read)
+    override def closeResult(values: Vector[A]): Unit =
+      if values != null then values.foreach(this.item.closeResult)
 
   given [A, B](using first: Codec[A], second: Codec[B]): Codec[(A, B)] with
     val signature = s"(${this.first.signature}${this.second.signature})"
+    override def closeResult(value: (A, B)): Unit =
+      if value != null then
+        this.first.closeResult(value._1)
+        this.second.closeResult(value._2)
     def encode(value: (A, B)): Handle =
       NativeValue.tuple(2)(index =>
         if index == 0 then this.first.encode(value._1)
@@ -234,17 +245,35 @@ object Codec:
           }
         }
       }
+    override def closeResult(values: Map[K, V]): Unit =
+      if values != null then
+        values.foreach { (k, v) =>
+          this.key.closeResult(k)
+          this.item.closeResult(v)
+        }
     def decode(value: Handle): Map[K, V] =
-      val result = Map.newBuilder[K, V]
+      var result = Map.empty[K, V]
+      // Decoding the same handle twice creates distinct UnixFD wrappers.
+      val handles =
+        if this.key.signature == "h" then
+          scala.collection.mutable.Set.empty[Int]
+        else null
       val size = Native.g_variant_n_children(value).toInt
       var index = 0
       while index < size do
         NativeValue.child(value, index) { entry =>
-          result += NativeValue.child(entry, 0)(this.key.read) ->
-            NativeValue.child(entry, 1)(this.item.read)
+          val key = NativeValue.child(entry, 0) { raw =>
+            if handles != null && !handles.add(Native.g_variant_get_handle(raw))
+            then throw new DecodingFailure("Duplicate dictionary key")
+            this.key.read(raw)
+          }
+          if result.contains(key) then
+            throw new DecodingFailure("Duplicate dictionary key")
+          result =
+            result.updated(key, NativeValue.child(entry, 1)(this.item.read))
         }
         index += 1
-      result.result()
+      result
 
   private[scbus] def untyped[A](codec: Codec[A]): Codec[Any] =
     codec.asInstanceOf[Codec[Any]]
@@ -261,8 +290,20 @@ final class Arguments[A] private[scbus] (
   def signature: String = this.fieldsSignature
   private lazy val expected = s"(${this.signature})"
 
+  private[scbus] def closeResult(value: A): Unit =
+    if value != null then
+      this.codecs.iterator.zip(this.unpack(value).iterator).foreach {
+        (codec, field) => codec.closeResult(field)
+      }
+
   private[scbus] def encode(value: A): Handle =
     val fields = this.unpack(value)
+    if fields.size != this.codecs.size then
+      throw DBusException(
+        DBusError.Encoding(
+          s"Expected ${this.codecs.size} arguments, received ${fields.size}"
+        )
+      )
     NativeValue.tuple(this.codecs.size)(i => this.codecs(i).encode(fields(i)))
 
   private[scbus] def decode(body: Handle): A =
@@ -276,7 +317,19 @@ final class Arguments[A] private[scbus] (
       )
     )
 
+/** Separate D-Bus output arguments. An ordinary tuple remains one struct. */
+final case class DBusResults[T <: Tuple](values: T)
+
 object Arguments:
+  private[scbus] def results[T <: Tuple](
+      codecs: Vector[Codec[Any]]
+  ): Arguments[DBusResults[T]] =
+    new Arguments[DBusResults[T]](
+      codecs,
+      result => result.values.productIterator.toVector,
+      values => DBusResults(Tuple.fromArray(values.toArray).asInstanceOf[T])
+    )
+
   def fields(codecs: Vector[Codec[Any]]): Arguments[Vector[Any]] =
     new Arguments(codecs, identity, identity)
 
@@ -363,14 +416,18 @@ object UInt64:
 final case class Signature private (value: String)
 
 object Signature:
+  private[scbus] val maxBytes = 255
   private[scbus] val basic = "ybnqiuxtdsogh"
 
   def literal(value: String): Signature =
-    require(value.length <= 255, "D-Bus signatures are limited to 255 bytes")
-    this.split(value)
+    require(
+      value.length <= maxBytes,
+      "D-Bus signatures are limited to 255 bytes"
+    )
+    this.validate(value)
     new Signature(value)
 
-  private[scbus] def split(value: String): Vector[String] =
+  private def validate(value: String): Unit =
     def fail(): Nothing = throw new IllegalArgumentException(
       s"Invalid D-Bus signature: $value"
     )
@@ -380,8 +437,7 @@ object Signature:
         case code if this.basic.contains(code) || code == 'v' => index + 1
         case 'a' if value.lift(index + 1).contains('{') =>
           val key = index + 2
-          if !value.lift(key).exists(this.basic.contains(_)) || arrays >= 32
-          then fail()
+          if !value.lift(key).exists(this.basic.contains(_)) then fail()
           val end = complete(key + 1, arrays + 1, structs + 1)
           if !value.lift(end).contains('}') then fail()
           end + 1
@@ -392,27 +448,72 @@ object Signature:
             end = complete(end, arrays, structs + 1)
           end + 1
         case _ => fail()
-    val result = Vector.newBuilder[String]
     var index = 0
-    while index < value.length do
-      val end = complete(index, 0, 0)
-      result += value.substring(index, end)
-      index = end
-    result.result()
+    while index < value.length do index = complete(index, 0, 0)
 
-/** Holds a runtime-typed D-Bus value without retaining a native reference. */
+/** An independent snapshot. Close snapshots containing Unix descriptors. Each
+  * call to as returns independently owned descriptors.
+  */
 final class Variant private (
     val signature: Signature,
-    private val contents: Array[Byte]
-):
-  def as[A](using codec: Codec[A]): A =
-    DecodingFailure.expose(NativeValue.release(this.encodeValue())(codec.read))
+    private val contents: Array[Byte],
+    private var descriptors: Handle
+) extends AutoCloseable:
+  private var closed = false
 
-  private[scbus] def encodeValue(): Handle =
-    if this.signature.value.contains('h') then
-      throw DBusException(
-        DBusError.Encoding("Unix file descriptor transfer is unavailable")
+  override def close(): Unit = this.synchronized {
+    if this.descriptors != null then
+      Native.g_object_unref(this.descriptors)
+      this.descriptors = null
+      this.closed = true
+  }
+
+  def duplicate(): Variant = this.synchronized {
+    this.requireOpen()
+    new Variant(this.signature, this.contents, this.retainDescriptors())
+  }
+
+  private def requireOpen(): Unit =
+    if this.closed then
+      throw new IllegalStateException("Closed descriptor variant")
+
+  private def retainDescriptors(): Handle =
+    if this.descriptors == null then null
+    else Native.g_object_ref(this.descriptors)
+
+  def as[A](using codec: Codec[A]): A =
+    this.decode(codec, transfer = true)(identity)
+
+  private[scbus] def decode[A, B](codec: Codec[A], transfer: Boolean)(
+      use: A => B
+  ): B =
+    val incoming = this.synchronized {
+      this.requireOpen()
+      this.retainDescriptors()
+    }
+    MessageFDs.scoped(incoming) { lists =>
+      val result = DecodingFailure.expose {
+        MessageFDs.usingLists(lists)(
+          NativeValue.release(this.restore())(codec.read)
+        )
+      }
+      if transfer then lists.transfer()
+      use(result)
+    }
+
+  private[scbus] def encodeValue(): Handle = this.synchronized {
+    this.requireOpen()
+    if this.descriptors == null then this.restore()
+    else
+      val lists = MessageFDs.current
+      if lists == null then
+        throw DBusException(DBusError.Encoding("Missing descriptor context"))
+      NativeValue.release(this.restore())(body =>
+        lists.encodeVariant(this, body, this.descriptors)
       )
+  }
+
+  private def restore(): Handle =
     Zone {
       val data = if this.contents.isEmpty then null else this.contents.at(0)
       Native.g_variant_ref_sink(
@@ -426,16 +527,48 @@ final class Variant private (
 
 object Variant:
   def apply[A](value: A)(using codec: Codec[A]): Variant =
-    DecodingFailure.expose(
-      NativeValue.release(codec.encode(value))(this.fromNative)
-    )
+    if !MessageFDs.possible(codec.signature) then
+      NativeValue.release(codec.encode(value))(body =>
+        this.snapshot(body, null)
+      )
+    else
+      MessageFDs.scoped() { lists =>
+        NativeValue.release(MessageFDs.usingLists(lists)(codec.encode(value))) {
+          body =>
+            this.snapshot(body, lists)
+        }
+      }
 
   private[scbus] def fromNative(value: Handle): Variant =
-    val signature = Signature.literal(
-      NativeValue.text(Native.g_variant_get_type_string(value))
-    )
-    if signature.value.contains('h') then
-      throw new DecodingFailure("Unix file descriptor transfer is unavailable")
+    val signature = NativeValue.text(Native.g_variant_get_type_string(value))
+    if !MessageFDs.possible(signature) then
+      this.snapshot(value, null, signature)
+    else
+      val context = MessageFDs.current
+      MessageFDs.scoped() { local =>
+        val incoming = if context == null then null else context.incoming
+        val copy = Native.scbus_remap_handles(value, incoming, local.outputList)
+        if copy == null then
+          throw new DecodingFailure("Invalid or unavailable variant descriptor")
+        val result =
+          NativeValue.release(copy)(body =>
+            this.snapshot(body, local, signature)
+          )
+        if context != null && result.descriptors != null then
+          context.own(result)
+        result
+      }
+
+  private def snapshot(value: Handle, lists: MessageFDs): Variant =
+    val signature = NativeValue.text(Native.g_variant_get_type_string(value))
+    this.snapshot(value, lists, signature)
+
+  private def snapshot(
+      value: Handle,
+      lists: MessageFDs,
+      wireType: String
+  ): Variant =
+    val signature = Signature.literal(wireType)
     // Snapshot the serialized bytes while the borrowed variant is alive.
     val size = Native.g_variant_get_size(value)
     if size > Int.MaxValue.toUSize then
@@ -445,10 +578,17 @@ object Variant:
       val data = Native.g_variant_get_data(value)
       if data == null then throw new DecodingFailure("Missing variant data")
       scala.scalanative.libc.string.memcpy(contents.at(0), data, size)
-    new Variant(signature, contents)
+    val descriptors =
+      if lists != null && lists.outgoing != null && Native
+          .g_unix_fd_list_get_length(lists.outgoing) > 0
+      then lists.takeOutput()
+      else null
+    new Variant(signature, contents, descriptors)
 
   given Codec[Variant] with
     val signature = "v"
+    override def closeResult(value: Variant): Unit =
+      if value != null then value.close()
     def encode(value: Variant): Handle =
       NativeValue.release(value.encodeValue())(child =>
         Native.g_variant_ref_sink(Native.g_variant_new_variant(child))

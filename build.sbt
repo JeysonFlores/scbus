@@ -4,7 +4,7 @@ scalaVersion := "3.3.6"
 
 name := "scbus"
 organization := "io.github.jeysonflores"
-version := "1.0.0"
+version := "1.0.1"
 description := "A typed D-Bus library for Scala Native"
 homepage := Some(url("https://github.com/JeysonFlores/scbus"))
 licenses := Seq("MIT" -> url("https://opensource.org/license/mit"))
