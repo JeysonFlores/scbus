@@ -14,6 +14,18 @@
   </a>
 </p>
 
+### Overview
+With this library you can build D-Bus services and clients using Scala Native. The overall purpose of this project (and the reason I decided to create it) is to use Scala's interesting type system to declare DBus interfaces, providing a really cool framework-like abstraction.
+
+You can choose between two backends: `glib` & `libsystemd` (`sd-bus`). GLib was the original implementation, the systemd backend was added later since I was looking for ways to improve the performance of this library.
+
+#### libsytemd
+This backend has an overall better performance in both memory and CPU usage. The `Codec` layer can have slightly higher overhead than GLib's, specially for high-complex data structures (nested structs with Enums, Maps, Tuples, Arrays). Also note that this backend will only work on those Linux distros that ship with Systemd (like Void, Alpine or Gentoo).
+
+I strongly suggest to use this backend as the default one if you're building an application for a specific platform that uses systemd and your application does not transport highly complex and nested data between servers and clients (if you're building D-Bus services you probably know that's not a good practice)
+
+#### GLib backend
+This backend works for non-systemd distros as well as for OSX and Windows. Although the performance is slightly worse than the one in the libsystemd backend (consumes ~20% more of memory and ~30% more CPU), the overall throughput is almost identical. If the concern of your application is platform support, this tradeoff would be negligible. 
 ### Installation
 
 The [development builds](SD-BUS_BACKEND_SUPPORT.md#local-maven-packages) provide two mutually exclusive Maven modules. Choose `scbus` for GDBus or `scbus-sdbus` for Linux sd-bus. Both expose `import scbus.*` and `derives Codec`. The [standalone consumer](tests/consumer/build.sbt) shows how to select the dependency with an sbt flag.
@@ -57,6 +69,8 @@ nativeConfig ~= { config =>
 ```
 
 ## Memory concerns & performance
+Scala Native is a work-in-progress project. It still has its challenges to overcome regarding performance and memory usage. That's why I tried to implement as many optimizations as I could, and hopefully will continue doing in future versions of the library.
+However, if you're trying to build a hyper-performant D-Bus application that can run on embedded systems and low-budget/old PCs, my suggestion is to use something else. 
 
 ### ZIO handler diagnostics
 
