@@ -80,13 +80,23 @@ private final class MessageOutput(m: Handle) extends Output:
   private def check(r: Int): Unit =
     if r < 0 then throw DBusException(DBusError.Encoding(NativeValue.errno(-r)))
   def number(t: Char, bits: Long): Unit =
-    val p = stackalloc[Long]()
     t match
-      case 'y'                   => !(p.asInstanceOf[Ptr[Byte]]) = bits.toByte
-      case 'n' | 'q'             => !(p.asInstanceOf[Ptr[Short]]) = bits.toShort
-      case 'b' | 'i' | 'u' | 'h' => !(p.asInstanceOf[Ptr[Int]]) = bits.toInt
-      case _                     => !p = bits
-    check(sd_bus_message_append_basic(m, t.toByte, p.asInstanceOf[Handle]))
+      case 'y' =>
+        val p = stackalloc[Byte]()
+        !p = bits.toByte
+        check(sd_bus_message_append_basic(m, t.toByte, p.asInstanceOf[Handle]))
+      case 'n' | 'q' =>
+        val p = stackalloc[Short]()
+        !p = bits.toShort
+        check(sd_bus_message_append_basic(m, t.toByte, p.asInstanceOf[Handle]))
+      case 'b' | 'i' | 'u' | 'h' =>
+        val p = stackalloc[Int]()
+        !p = bits.toInt
+        check(sd_bus_message_append_basic(m, t.toByte, p.asInstanceOf[Handle]))
+      case _ =>
+        val p = stackalloc[Long]()
+        !p = bits
+        check(sd_bus_message_append_basic(m, t.toByte, p.asInstanceOf[Handle]))
   def string(t: Char, value: String): Unit = Zone {
     check(sd_bus_message_append_basic(m, t.toByte, NativeValue.cstring(value)))
   }
@@ -107,13 +117,23 @@ private[scbus] final class MessageInput(body: Handle) extends Input:
         if r < 0 then NativeValue.errno(-r) else "Unexpected end of message"
       )
   def number(t: Char): Long =
-    val p = stackalloc[Long]()
-    check(sd_bus_message_read_basic(m, t.toByte, p.asInstanceOf[Handle]))
     t match
-      case 'y'                   => (!(p.asInstanceOf[Ptr[Byte]])).toLong
-      case 'n' | 'q'             => (!(p.asInstanceOf[Ptr[Short]])).toLong
-      case 'b' | 'i' | 'u' | 'h' => (!(p.asInstanceOf[Ptr[Int]])).toLong
-      case _                     => !p
+      case 'y' =>
+        val p = stackalloc[Byte]()
+        check(sd_bus_message_read_basic(m, t.toByte, p.asInstanceOf[Handle]))
+        (!p).toLong
+      case 'n' | 'q' =>
+        val p = stackalloc[Short]()
+        check(sd_bus_message_read_basic(m, t.toByte, p.asInstanceOf[Handle]))
+        (!p).toLong
+      case 'b' | 'i' | 'u' | 'h' =>
+        val p = stackalloc[Int]()
+        check(sd_bus_message_read_basic(m, t.toByte, p.asInstanceOf[Handle]))
+        (!p).toLong
+      case _ =>
+        val p = stackalloc[Long]()
+        check(sd_bus_message_read_basic(m, t.toByte, p.asInstanceOf[Handle]))
+        !p
   def string(t: Char): String =
     val p = stackalloc[CString]()
     check(sd_bus_message_read_basic(m, t.toByte, p.asInstanceOf[Handle]))

@@ -82,12 +82,19 @@ object Codec:
   given [A](using item: Codec[A]): Codec[Vector[A]] with
     val signature = "a" + item.signature
     def write(out: Output, values: Vector[A]): Unit =
-      out.container('a', item.signature)(values.foreach(item.write(out, _)))
+      out.container('a', item.signature) {
+        var index = 0
+        while index < values.length do
+          item.write(out, values(index))
+          index += 1
+      }
     def decode(in: Input): Vector[A] =
       in.container('a', item.signature) {
-        val result = Vector.newBuilder[A]
-        while !in.end do result += item.read(in)
-        result.result()
+        if in.end then Vector.empty
+        else
+          val result = Vector.newBuilder[A]
+          while !in.end do result += item.read(in)
+          result.result()
       }
     override def closeResult(values: Vector[A]): Unit =
       if values != null then values.foreach(item.closeResult)
@@ -163,7 +170,7 @@ final class Arguments[A] private[scbus] (
     private[scbus] val unpack: A => Vector[Any],
     private[scbus] val pack: Vector[Any] => A
 ):
-  private lazy val fieldsSignature = this.codecs.map(_.signature).mkString
+  private val fieldsSignature = this.codecs.iterator.map(_.signature).mkString
   def signature: String = this.fieldsSignature
   private[scbus] def closeResult(value: A): Unit =
     if value != null then
@@ -191,7 +198,15 @@ final class Arguments[A] private[scbus] (
       throw new DecodingFailure(s"Expected ($signature), received ($actual)")
     decodeFields(in)
 
-  private[scbus] def decodeFields(in: Input): A = pack(codecs.map(_.read(in)))
+  private[scbus] def decodeFields(in: Input): A =
+    if codecs.isEmpty then pack(Vector.empty)
+    else
+      val values = Vector.newBuilder[Any]
+      var index = 0
+      while index < codecs.length do
+        values += codecs(index).read(in)
+        index += 1
+      pack(values.result())
 
 object Arguments:
   private[scbus] def results[T <: Tuple](
