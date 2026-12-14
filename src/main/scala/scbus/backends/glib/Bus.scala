@@ -1,4 +1,4 @@
-package scbus.backends.glib
+package scbus.middleware
 
 import scbus.{DBusError, DBusException, Handle, NativeValue}
 import scala.scalanative.unsafe.{CInt, CString, Ptr, Zone, extern, stackalloc}
@@ -7,7 +7,7 @@ import scala.scalanative.unsafe.{CInt, CString, Ptr, Zone, extern, stackalloc}
 private object GDBus:
   def scbus_open(system: CInt, message: Ptr[CString]): Handle = extern
 
-private[scbus] object Bus:
+private[scbus] object Backend:
   def open(system: Boolean): Handle = Zone {
     val problem = stackalloc[CString]()
     !problem = null

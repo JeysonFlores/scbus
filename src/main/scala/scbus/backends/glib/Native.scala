@@ -83,7 +83,58 @@ private[scbus] object Native:
   def g_variant_new_variant(value: Handle): Handle = extern
   def g_variant_new_tuple(values: Ptr[Handle], length: CSize): Handle = extern
 
+private[scbus] type Encoded = Handle
+
 private[scbus] object NativeValue:
+  inline def request(
+      address: ObjectAddress,
+      interface: String,
+      method: String,
+      inline withBus: (Handle => Handle) => Handle
+  )(inline encode: Handle): Handle = encode
+  inline def response(event: Handle)(inline encode: Handle): Handle = encode
+  inline def signal(
+      bus: Handle,
+      path: String,
+      interface: String,
+      member: String
+  )(inline encode: Handle): Handle = encode
+
+  def propertyField(body: Handle, index: Int): String =
+    this.child(body, index)(summon[Codec[String]].read)
+
+  def propertyValue(body: Handle, codec: Codec[Any], lists: MessageFDs): Any =
+    this.child(body, 2) { variant =>
+      this.child(variant, 0)(value =>
+        MessageFDs.usingLists(lists)(codec.read(value))
+      )
+    }
+
+  def propertyReply(codec: Codec[Any], value: Any, lists: MessageFDs): Handle =
+    this.release(MessageFDs.usingLists(lists)(codec.encode(value))) { encoded =>
+      this.tuple(1)(_ => this.box(encoded))
+    }
+
+  def properties(
+      fields: Vector[Property[DBusInterface]],
+      service: DBusInterface,
+      lists: MessageFDs
+  ): Handle =
+    this.tuple(1) { _ =>
+      this.dictionary { builder =>
+        fields.foreach { field =>
+          field.get.foreach { getter =>
+            val value = getter(service)
+            this.release(
+              MessageFDs.usingLists(lists)(field.codec.encode(value))
+            ) { encoded =>
+              this.addEntry(builder, field.name, encoded)
+            }
+          }
+        }
+      }
+    }
+
   def release[A](value: Handle)(use: Handle => A): A =
     try use(value)
     finally Native.g_variant_unref(value)

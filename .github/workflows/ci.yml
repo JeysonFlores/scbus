@@ -9,12 +9,12 @@ permissions:
 
 jobs:
   check:
-    name: ${{ matrix.check }}
+    name: ${{ matrix.backend }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        check: [Format, Compile]
+        backend: [glib, sdbus]
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-java@v5
@@ -24,16 +24,19 @@ jobs:
           cache: sbt
       - uses: sbt/setup-sbt@v1
 
-      - name: Check Scala and sbt formatting
-        if: matrix.check == 'Format'
-        run: sbt -batch scalafmtCheckAll scalafmtSbtCheck
-
-      - name: Install Scala Native and GLib build dependencies
-        if: matrix.check == 'Compile'
+      - name: Install native dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang libglib2.0-dev pkg-config
+          sudo apt-get install -y clang dbus-daemon pkg-config ${{ matrix.backend == 'glib' && 'libglib2.0-dev' || 'libsystemd-dev' }}
 
-      - name: Compile Scala sources and tests and link a release executable
-        if: matrix.check == 'Compile'
-        run: sbt -batch "Test / compile" nativeLinkReleaseFast
+      - name: Check formatting, build and install locally
+        run: |
+          sbt -batch -Dscbus.backend=${{ matrix.backend }} \
+            scalafmtCheckAll scalafmtSbtCheck "Test / compile" nativeLinkReleaseFast publishM2
+          python3 tests/check-package.py target/scala-*/scbus*-SNAPSHOT.jar
+
+      - name: Test a standalone Maven consumer
+        working-directory: tests/consumer
+        run: |
+          sbt -batch -Dscbus.backend=${{ matrix.backend }} nativeLink
+          dbus-run-session -- target/scala-3.3.6/codec-consumer

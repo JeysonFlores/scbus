@@ -16,7 +16,9 @@
 
 ### Installation
 
-#### Requeriments
+The [development builds](SD-BUS_BACKEND_SUPPORT.md#local-maven-packages) provide two mutually exclusive Maven modules. Choose `scbus` for GDBus or `scbus-sdbus` for Linux sd-bus. Both expose `import scbus.*` and `derives Codec`. The [standalone consumer](tests/consumer/build.sbt) shows how to select the dependency with an sbt flag.
+
+#### Requirements for the 1.0.1 release
 
 - `libglib2.0-dev`
 - `pkg-config`
@@ -275,7 +277,9 @@ def watchConnection(bus: Connection): Registration =
 
 ### Linux
 
-This library uses GLib under the hood, this means that even if you're using a non-systemd distro like Void or Alpine, this library will still work.
+The development branch also offers an experimental [sd-bus transport](SD-BUS_BACKEND_SUPPORT.md#backend-selection). Install `libsystemd-dev` and `pkg-config` and build this checkout with `sbt -Dscbus.backend=sdbus nativeLink`. GDBus remains the default and requires no libsystemd development files.
+
+The default backend uses GLib under the hood, this means that even if you're using a non-systemd distro like Void or Alpine, this library will still work.
 
 ### OSX
 

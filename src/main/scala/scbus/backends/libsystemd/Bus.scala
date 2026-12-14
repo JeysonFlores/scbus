@@ -1,4 +1,4 @@
-package scbus.backends.libsystemd
+package scbus.middleware
 
 import scbus.{DBusError, DBusException, Handle, NativeValue}
 import scala.scalanative.unsafe.{CInt, CString, Ptr, Zone, extern, stackalloc}
@@ -9,7 +9,7 @@ private object SdBus:
   def sd_bus_open_user(bus: Ptr[Handle]): CInt = extern
   def scbus_attach(bus: Handle, message: Ptr[CString]): Handle = extern
 
-private[scbus] object Bus:
+private[scbus] object Backend:
   def open(system: Boolean): Handle = Zone {
     val connection = stackalloc[Handle]()
     val problem = stackalloc[CString]()

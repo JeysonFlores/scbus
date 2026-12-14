@@ -11,7 +11,6 @@ static void report(GError *error, char **message, char **name) {
     g_error_free(error);
 }
 
-#ifndef SCBUS_SDBUS
 typedef struct {
     gatomicrefcount refs;
     GMainContext *context;
@@ -338,7 +337,6 @@ int scbus_emit(ScBus *bus, const char *path, const char *interface,
 }
 
 void scbus_unwatch(ScBus *bus, guint id) { g_bus_unwatch_name(id); }
-#endif
 
 GVariant *scbus_parse(const char *signature, const char *value, char **message) {
     GError *error = NULL;

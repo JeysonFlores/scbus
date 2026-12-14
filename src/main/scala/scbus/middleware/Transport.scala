@@ -1,6 +1,13 @@
 package scbus
 
-import scala.scalanative.unsafe.{CInt, CString, CUnsignedInt, Ptr, blocking, extern}
+import scala.scalanative.unsafe.{
+  CInt,
+  CString,
+  CUnsignedInt,
+  Ptr,
+  blocking,
+  extern
+}
 
 private[scbus] type Handle = Ptr[Byte]
 

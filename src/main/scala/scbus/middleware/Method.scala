@@ -12,6 +12,7 @@ final class Method[A <: DBusInterface] private[scbus] (
         A,
         UniqueName,
         Handle,
+        Handle,
         MessageFDs
     ) => Task[Handle]
 )
@@ -66,13 +67,16 @@ object Method:
       output,
       argumentNames,
       outputName,
-      (service, sender, body, lists) =>
+      (service, sender, event, body, lists) =>
         ZIO
           .attempt(MessageFDs.usingLists(lists)(input.decode(body)))
           .flatMap(run(service, sender, _))
           .flatMap(value =>
             ZIO.attempt {
-              try MessageFDs.usingLists(lists)(output.encode(value))
+              try
+                MessageFDs.usingLists(lists)(
+                  NativeValue.response(event)(output.encode(value))
+                )
               catch
                 case scala.util.control.NonFatal(error) =>
                   // Already visited wrappers are safe to close again at dispatch cleanup.

@@ -1,59 +1,79 @@
-#ifdef SCBUS_SDBUS
-#include "sdbus-values.h"
+#define _GNU_SOURCE
+#include <systemd/sd-bus.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
 #include <poll.h>
 #include <sys/eventfd.h>
 #include <unistd.h>
 
-/* Serialize all sd-bus access, including message unref. The worker only
- * holds the mutex while processing messages. Scala callbacks run on the
- * existing dispatch fibers, so a handler can make a nested call. */
+/* The worker owns dispatch. The mutex protects connection operations and
+ * message reference changes. Each Scala decoder has a private cursor. */
+typedef struct ScEvent ScEvent;
+typedef struct Registration Registration;
 typedef struct {
-    gatomicrefcount refs;
+    atomic_uint refs;
     sd_bus *bus;
-    GMutex lock;
-    GCond changed;
-    GThread *worker;
+    pthread_mutex_t lock;
+    pthread_cond_t changed;
+    pthread_t worker;
     int wake;
-    gboolean closed, interrupted;
-    GQueue events;
-    GHashTable *registrations;
-    guint next_id;
+    bool closed, interrupted;
+    ScEvent *head, *tail;
+    Registration *registrations;
+    unsigned next_id;
 } ScBus;
 
-typedef struct {
+struct Registration {
     ScBus *owner;
-    guint id;
+    unsigned id;
     sd_bus_slot *slot, *initial;
-    char *path;
-    GDBusNodeInfo *node;
-    gboolean initialized;
-} Registration;
+    char *path, *interface, *xml;
+    bool initialized;
+    Registration *next;
+};
 
 typedef struct {
     ScBus *owner;
-    sd_bus_message *call;
-    guint subscription;
-    gboolean watch;
-    GVariant *body;
-    GUnixFDList *fds;
-} ScEvent;
+    sd_bus_message *message;
+} ScBody;
 
-static void free_registration(gpointer data) {
-    Registration *reg = data;
+struct ScEvent {
+    ScBody body;
+    unsigned subscription;
+    bool watch;
+    ScEvent *next;
+};
+
+static void free_registration(Registration *reg) {
     sd_bus_slot_unref(reg->initial);
     sd_bus_slot_unref(reg->slot);
-    g_clear_pointer(&reg->node, g_dbus_node_info_unref);
-    g_free(reg->path);
-    g_free(reg);
+    free(reg->path);
+    free(reg->interface);
+    free(reg->xml);
+    free(reg);
 }
+
+static void unlock_bus(ScBus **b) { pthread_mutex_unlock(&(*b)->lock); }
+#define LOCK_BUS(b) ScBus *guard __attribute__((cleanup(unlock_bus))) = (b); \
+                    pthread_mutex_lock(&guard->lock)
+
+int scbus_dup_fd(int fd) { return fcntl(fd, F_DUPFD_CLOEXEC, 0); }
 
 static void notify_worker(ScBus *b) {
     while (eventfd_write(b->wake, 1) < 0 && errno == EINTR) {}
 }
 
-static gpointer process_bus(gpointer data) {
+static void *process_bus(void *data) {
     ScBus *b = data;
-    g_mutex_lock(&b->lock);
+    pthread_mutex_lock(&b->lock);
     while (!b->closed) {
         int r = sd_bus_process(b->bus, NULL);
         if (r < 0 || !sd_bus_is_open(b->bus)) break;
@@ -64,133 +84,193 @@ static gpointer process_bus(gpointer data) {
         if (events < 0 || sd_bus_get_timeout(b->bus, &deadline) < 0) break;
         int timeout = -1;
         if (deadline != UINT64_MAX) {
-            gint64 left = (gint64)deadline - g_get_monotonic_time();
-            timeout = CLAMP((left + 999) / 1000, 0, G_MAXINT);
+            struct timespec now;
+            clock_gettime(CLOCK_MONOTONIC, &now);
+            int64_t left = (int64_t)deadline - (now.tv_sec * 1000000 + now.tv_nsec / 1000);
+            timeout = left <= 0 ? 0 : left / 1000 >= INT_MAX ? INT_MAX : (int)((left + 999) / 1000);
         }
         struct pollfd fds[] = {
             {sd_bus_get_fd(b->bus), events, 0}, {b->wake, POLLIN, 0}
         };
-        g_mutex_unlock(&b->lock);
+        pthread_mutex_unlock(&b->lock);
         r = poll(fds, 2, timeout);
         int error = errno;
-        g_mutex_lock(&b->lock);
+        pthread_mutex_lock(&b->lock);
         if (r < 0 && error != EINTR) break;
         if (fds[1].revents & POLLIN) {
             eventfd_t count;
             eventfd_read(b->wake, &count);
         }
     }
-    b->closed = TRUE;
-    g_cond_broadcast(&b->changed);
-    g_mutex_unlock(&b->lock);
+    b->closed = true;
+    pthread_cond_broadcast(&b->changed);
+    pthread_mutex_unlock(&b->lock);
     return NULL;
 }
 
-void scbus_ref(ScBus *b) { g_atomic_ref_count_inc(&b->refs); }
+void scbus_ref(ScBus *b) { atomic_fetch_add(&b->refs, 1); }
 
 void scbus_unref(ScBus *b) {
-    if (!g_atomic_ref_count_dec(&b->refs)) return;
-    g_hash_table_unref(b->registrations);
+    if (atomic_fetch_sub(&b->refs, 1) != 1) return;
     sd_bus_unref(b->bus);
     if (b->wake >= 0) close(b->wake);
-    g_cond_clear(&b->changed);
-    g_mutex_clear(&b->lock);
-    g_free(b);
+    pthread_cond_destroy(&b->changed);
+    pthread_mutex_destroy(&b->lock);
+    free(b);
 }
 
 static int route_method(sd_bus_message *, void *, sd_bus_error *);
 
 /* Takes ownership of the connection on both success and failure. */
 ScBus *scbus_attach(sd_bus *connection, char **message) {
-    ScBus *b = g_new0(ScBus, 1);
-    g_atomic_ref_count_init(&b->refs);
-    g_mutex_init(&b->lock);
-    g_cond_init(&b->changed);
-    b->registrations = g_hash_table_new_full(NULL, NULL, NULL, free_registration);
+    ScBus *b = calloc(1, sizeof(*b));
+    if (!b) {
+        sd_bus_unref(connection);
+        *message = strdup("Cannot allocate connection");
+        return NULL;
+    }
+    atomic_init(&b->refs, 1);
+    pthread_mutex_init(&b->lock, NULL);
+    pthread_cond_init(&b->changed, NULL);
     b->wake = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
     b->bus = connection;
     int r = b->wake < 0 ? -errno : 0;
     const char *unique;
     if (r >= 0) r = sd_bus_get_unique_name(b->bus, &unique);
     if (r >= 0) r = sd_bus_add_filter(b->bus, NULL, route_method, b);
+    if (r >= 0) r = -pthread_create(&b->worker, NULL, process_bus, b);
     if (r < 0) {
-        *message = g_strdup(g_strerror(-r));
+        *message = strdup(strerror(-r));
         scbus_unref(b);
         return NULL;
     }
-    b->worker = g_thread_new("scbus-sd", process_bus, b);
     return b;
 }
 
 int scbus_closed(ScBus *b) {
-    g_autoptr(GMutexLocker) lock = g_mutex_locker_new(&b->lock);
+    LOCK_BUS(b);
     return b->closed;
 }
 
 int scbus_supports_fds(ScBus *b) {
-    g_autoptr(GMutexLocker) lock = g_mutex_locker_new(&b->lock);
+    LOCK_BUS(b);
     return !b->closed && sd_bus_can_send(b->bus, 'h') > 0;
 }
 
 void scbus_wake(ScBus *b) {
-    g_mutex_lock(&b->lock);
-    b->interrupted = TRUE;
-    g_cond_broadcast(&b->changed);
-    g_mutex_unlock(&b->lock);
+    pthread_mutex_lock(&b->lock);
+    b->interrupted = true;
+    pthread_cond_broadcast(&b->changed);
+    pthread_mutex_unlock(&b->lock);
+}
+
+static ScEvent *dequeue(ScBus *b) {
+    ScEvent *e = b->head;
+    if (e && !(b->head = e->next)) b->tail = NULL;
+    return e;
 }
 
 ScEvent *scbus_poll(ScBus *b) {
-    g_autoptr(GMutexLocker) lock = g_mutex_locker_new(&b->lock);
-    while (!b->closed && !b->interrupted && g_queue_is_empty(&b->events))
-        g_cond_wait(&b->changed, &b->lock);
-    b->interrupted = FALSE;
-    return b->closed ? NULL : g_queue_pop_head(&b->events);
+    LOCK_BUS(b);
+    while (!b->closed && !b->interrupted && !b->head)
+        pthread_cond_wait(&b->changed, &b->lock);
+    b->interrupted = false;
+    return b->closed ? NULL : dequeue(b);
 }
 
-static void enqueue(ScBus *b, ScEvent *e) {
+static int enqueue(ScBus *b, sd_bus_message *m, unsigned id, bool watch) {
+    ScEvent *e = calloc(1, sizeof(*e));
+    if (!e) return -ENOMEM;
     scbus_ref(b);
-    e->owner = b;
-    g_queue_push_tail(&b->events, e);
-    g_cond_broadcast(&b->changed);
+    e->body = (ScBody){b, sd_bus_message_ref(m)};
+    e->subscription = id;
+    e->watch = watch;
+    if (b->tail) b->tail->next = e;
+    else b->head = e;
+    b->tail = e;
+    pthread_cond_broadcast(&b->changed);
+    return 1;
+}
+
+static void release_body(ScBody *body) {
+    ScBus *b = body->owner;
+    pthread_mutex_lock(&b->lock);
+    sd_bus_message_unref(body->message);
+    pthread_mutex_unlock(&b->lock);
+    scbus_unref(b);
+}
+
+void scbus_body_free(ScBody *body) {
+    release_body(body);
+    free(body);
 }
 
 void scbus_event_free(ScEvent *e) {
-    ScBus *b = e->owner;
-    if (e->call) {
-        g_mutex_lock(&b->lock);
-        sd_bus_message_unref(e->call);
-        g_mutex_unlock(&b->lock);
-    }
-    g_variant_unref(e->body);
-    g_clear_object(&e->fds);
-    g_free(e);
-    scbus_unref(b);
+    release_body(&e->body);
+    free(e);
 }
 
 void scbus_close(ScBus *b) {
-    g_mutex_lock(&b->lock);
-    b->closed = TRUE;
+    pthread_mutex_lock(&b->lock);
+    b->closed = true;
     notify_worker(b);
-    g_cond_broadcast(&b->changed);
-    g_mutex_unlock(&b->lock);
-    g_thread_join(b->worker);
-    g_mutex_lock(&b->lock);
-    g_hash_table_remove_all(b->registrations);
+    pthread_cond_broadcast(&b->changed);
+    pthread_mutex_unlock(&b->lock);
+    pthread_join(b->worker, NULL);
+    pthread_mutex_lock(&b->lock);
+    while (b->registrations) {
+        Registration *reg = b->registrations;
+        b->registrations = reg->next;
+        free_registration(reg);
+    }
     sd_bus_close(b->bus);
-    g_mutex_unlock(&b->lock);
-    while (!g_queue_is_empty(&b->events))
-        scbus_event_free(g_queue_pop_head(&b->events));
+    pthread_mutex_unlock(&b->lock);
+    while (b->head) scbus_event_free(dequeue(b));
     scbus_unref(b);
 }
 
-guint scbus_event_subscription(ScEvent *e) { return e->subscription; }
+unsigned scbus_event_subscription(ScEvent *e) { return e->subscription; }
 int scbus_event_is_watch(ScEvent *e) { return e->watch; }
-const char *scbus_event_sender(ScEvent *e) { return sd_bus_message_get_sender(e->call); }
-const char *scbus_event_path(ScEvent *e) { return sd_bus_message_get_path(e->call); }
-const char *scbus_event_interface(ScEvent *e) { return sd_bus_message_get_interface(e->call); }
-const char *scbus_event_member(ScEvent *e) { return sd_bus_message_get_member(e->call); }
-GVariant *scbus_event_body(ScEvent *e) { return e->body; }
-GUnixFDList *scbus_event_fds(ScEvent *e) { return e->fds ? g_object_ref(e->fds) : NULL; }
+const char *scbus_event_sender(ScEvent *e) { return sd_bus_message_get_sender(e->body.message); }
+const char *scbus_event_path(ScEvent *e) { return sd_bus_message_get_path(e->body.message); }
+const char *scbus_event_interface(ScEvent *e) { return sd_bus_message_get_interface(e->body.message); }
+const char *scbus_event_member(ScEvent *e) { return sd_bus_message_get_member(e->body.message); }
+ScBody *scbus_event_body(ScEvent *e) { return &e->body; }
+sd_bus_message *scbus_cursor(ScBody *body) { return body->message; }
+/* sd-bus owns received descriptors. A non-null marker requests a Scala
+ * cleanup scope for signal callbacks that may borrow descriptors. */
+void *scbus_event_fds(ScEvent *e) {
+    const char *sig = sd_bus_message_get_signature(e->body.message, true);
+    return sig && strpbrk(sig, "hv") ? e : NULL;
+}
+
+static ScBody *wrap(ScBus *b, sd_bus_message *m) {
+    ScBody *body = malloc(sizeof(*body));
+    if (!body) {
+        sd_bus_message_unref(m);
+        return NULL;
+    }
+    scbus_ref(b);
+    *body = (ScBody){b, m};
+    return body;
+}
+
+ScBody *scbus_new_message(ScBus *b, const char *destination, const char *path,
+        const char *interface, const char *member) {
+    LOCK_BUS(b);
+    sd_bus_message *m;
+    int r = destination ?
+        sd_bus_message_new_method_call(b->bus, &m, destination, path, interface, member) :
+        sd_bus_message_new_signal(b->bus, &m, path, interface, member);
+    return r < 0 ? NULL : wrap(b, m);
+}
+
+ScBody *scbus_new_reply(ScEvent *e) {
+    ScBus *b = e->body.owner;
+    LOCK_BUS(b);
+    sd_bus_message *m;
+    return sd_bus_message_new_method_return(e->body.message, &m) < 0 ? NULL : wrap(b, m);
+}
 
 typedef struct {
     ScBus *owner;
@@ -200,110 +280,115 @@ typedef struct {
 static int complete(sd_bus_message *m, void *data, sd_bus_error *error) {
     Pending *p = data;
     p->reply = sd_bus_message_ref(m);
-    g_cond_broadcast(&p->owner->changed);
+    pthread_cond_broadcast(&p->owner->changed);
     return 1;
 }
 
-GVariant *scbus_call(ScBus *b, const char *destination, const char *path,
-        const char *interface, const char *member, GVariant *body, int timeout,
-        char **message, char **name, GUnixFDList *outgoing, GUnixFDList **incoming) {
-    g_autoptr(GMutexLocker) lock = g_mutex_locker_new(&b->lock);
-    sd_bus_message *m = NULL;
+ScBody *scbus_call(ScBus *b, const char *destination, const char *path,
+        const char *interface, const char *member, ScBody *body, int timeout,
+        char **message, char **name, void *outgoing, void **incoming) {
+    LOCK_BUS(b);
     sd_bus_slot *slot = NULL;
     Pending pending = {.owner = b};
     int r = b->closed ? -ENOTCONN :
-        sd_bus_message_new_method_call(b->bus, &m, destination, path, interface, member);
-    if (r >= 0) r = write_children(m, body, outgoing);
-    if (r >= 0) r = sd_bus_call_async(b->bus, &slot, m, complete, &pending, timeout * 1000ULL);
-    sd_bus_message_unref(m);
+        sd_bus_call_async(b->bus, &slot, body->message, complete, &pending, timeout * 1000ULL);
     if (r >= 0) {
         notify_worker(b);
-        while (!pending.reply && !b->closed) g_cond_wait(&b->changed, &b->lock);
+        while (!pending.reply && !b->closed) pthread_cond_wait(&b->changed, &b->lock);
         sd_bus_slot_unref(slot);
         if (!pending.reply) r = -ENOTCONN;
     }
-    GVariant *result = NULL;
+    ScBody *result = NULL;
     if (r < 0) {
-        *message = g_strdup(g_strerror(-r));
+        *message = strdup(strerror(-r));
     } else {
         const sd_bus_error *error = sd_bus_message_get_error(pending.reply);
         if (error) {
-            *name = g_strdup(error->name);
-            *message = g_strdup(error->message);
+            *name = strdup(error->name);
+            *message = strdup(error->message);
         } else {
-            result = read_body(pending.reply, incoming);
-            if (!result) *message = g_strdup("Cannot decode sd-bus reply");
+            result = wrap(b, pending.reply);
+            pending.reply = NULL;
+            if (!result) *message = strdup("Cannot decode sd-bus reply");
         }
     }
     sd_bus_message_unref(pending.reply);
     return result;
 }
 
-static int send_message(ScBus *b, sd_bus_message *m, GVariant *body, GUnixFDList *fds) {
-    int r = write_children(m, body, fds);
-    if (r >= 0) r = sd_bus_send(b->bus, m, NULL);
-    sd_bus_message_unref(m);
-    notify_worker(b);
-    return r;
-}
-
 int scbus_emit(ScBus *b, const char *path, const char *interface,
-        const char *member, GVariant *body, GUnixFDList *fds, char **message) {
-    g_autoptr(GMutexLocker) lock = g_mutex_locker_new(&b->lock);
-    sd_bus_message *m;
-    int r = sd_bus_message_new_signal(b->bus, &m, path, interface, member);
-    if (r >= 0) r = send_message(b, m, body, fds);
-    if (r < 0) *message = g_strdup(g_strerror(-r));
+        const char *member, ScBody *body, void *fds, char **message) {
+    LOCK_BUS(b);
+    int r = sd_bus_send(b->bus, body->message, NULL);
+    notify_worker(b);
+    if (r < 0) *message = strdup(strerror(-r));
     return r >= 0;
 }
 
 void scbus_error(ScEvent *e, const char *name, const char *message) {
-    ScBus *b = e->owner;
-    g_autoptr(GMutexLocker) lock = g_mutex_locker_new(&b->lock);
-    sd_bus_reply_method_errorf(e->call, name, "%s", message);
+    ScBus *b = e->body.owner;
+    LOCK_BUS(b);
+    sd_bus_reply_method_errorf(e->body.message, name, "%s", message);
     notify_worker(b);
 }
 
-void scbus_reply(ScEvent *e, GVariant *body, GUnixFDList *fds) {
-    ScBus *b = e->owner;
-    g_autoptr(GMutexLocker) lock = g_mutex_locker_new(&b->lock);
-    sd_bus_message *m;
-    int r = sd_bus_message_new_method_return(e->call, &m);
-    if (r >= 0) r = send_message(b, m, body, fds);
+void scbus_reply(ScEvent *e, ScBody *body, void *fds) {
+    ScBus *b = e->body.owner;
+    LOCK_BUS(b);
+    int r = sd_bus_send(b->bus, body->message, NULL);
+    notify_worker(b);
     if (r < 0) {
-        sd_bus_reply_method_errno(e->call, -r, NULL);
+        sd_bus_reply_method_errno(e->body.message, -r, NULL);
         notify_worker(b);
     }
 }
 
-static guint install(ScBus *b, Registration *reg) {
+static unsigned install(ScBus *b, Registration *reg) {
     reg->owner = b;
     reg->id = ++b->next_id;
-    g_hash_table_insert(b->registrations, GUINT_TO_POINTER(reg->id), reg);
+    reg->next = b->registrations;
+    b->registrations = reg;
     notify_worker(b);
     return reg->id;
 }
 
-void scbus_unregister(ScBus *b, guint id) {
-    g_autoptr(GMutexLocker) lock = g_mutex_locker_new(&b->lock);
-    g_hash_table_remove(b->registrations, GUINT_TO_POINTER(id));
+void scbus_unregister(ScBus *b, unsigned id) {
+    LOCK_BUS(b);
+    Registration **link = &b->registrations;
+    while (*link && (*link)->id != id) link = &(*link)->next;
+    if (*link) {
+        Registration *reg = *link;
+        *link = reg->next;
+        free_registration(reg);
+    }
     notify_worker(b);
 }
 
-void scbus_unwatch(ScBus *b, guint id) { scbus_unregister(b, id); }
-void scbus_unsubscribe(ScBus *b, guint id) { scbus_unregister(b, id); }
+void scbus_unwatch(ScBus *b, unsigned id) { scbus_unregister(b, id); }
+void scbus_unsubscribe(ScBus *b, unsigned id) { scbus_unregister(b, id); }
 
-guint scbus_register(ScBus *b, const char *path, const char *xml, char **message) {
-    g_autoptr(GError) error = NULL;
-    GDBusNodeInfo *node = g_dbus_node_info_new_for_xml(xml, &error);
-    if (!node) {
-        *message = g_strdup(error->message);
+unsigned scbus_register(ScBus *b, const char *path, const char *xml, char **message) {
+    /* The shared contract emits one validated interface per node. */
+    const char *prefix = "<node><interface name=\"";
+    size_t len = strlen(xml);
+    const char *start = xml + strlen(prefix);
+    const char *end = strncmp(xml, prefix, strlen(prefix)) ? NULL : strchr(start, '"');
+    if (!end || len < 13 || strcmp(xml + len - 7, "</node>")) {
+        *message = strdup("Invalid interface XML");
         return 0;
     }
-    g_autoptr(GMutexLocker) lock = g_mutex_locker_new(&b->lock);
-    Registration *reg = g_new0(Registration, 1);
-    reg->node = node;
-    reg->path = g_strdup(path);
+    Registration *reg = calloc(1, sizeof(*reg));
+    if (reg) {
+        reg->path = strdup(path);
+        reg->interface = strndup(start, end - start);
+        reg->xml = strndup(xml + 6, len - 13);
+    }
+    if (!reg || !reg->path || !reg->interface || !reg->xml) {
+        if (reg) free_registration(reg);
+        *message = strdup("Cannot allocate interface");
+        return 0;
+    }
+    LOCK_BUS(b);
     return install(b, reg);
 }
 
@@ -316,60 +401,59 @@ static int route_method(sd_bus_message *m, void *data, sd_bus_error *error) {
     const char *path = sd_bus_message_get_path(m);
     const char *iface = sd_bus_message_get_interface(m);
     if (!iface) return 0;
-    gboolean introspect = sd_bus_message_is_method_call(m,
+    bool introspect = sd_bus_message_is_method_call(m,
         "org.freedesktop.DBus.Introspectable", "Introspect") > 0;
-    gboolean properties = g_str_equal(iface, "org.freedesktop.DBus.Properties");
-    g_autoptr(GString) xml = introspect ? g_string_new("<node>") : NULL;
-    GHashTableIter iter;
-    gpointer value;
-    gboolean found = FALSE;
-    g_hash_table_iter_init(&iter, b->registrations);
-    while (g_hash_table_iter_next(&iter, NULL, &value)) {
-        Registration *reg = value;
-        if (!reg->node || !g_str_equal(path, reg->path)) continue;
-        GDBusInterfaceInfo *info = reg->node->interfaces[0];
-        if (introspect) g_dbus_interface_info_generate_xml(info, 0, xml);
-        else if (!properties && !g_str_equal(iface, info->name)) continue;
-        found = TRUE;
+    bool properties = !strcmp(iface, "org.freedesktop.DBus.Properties");
+    size_t length = 14;
+    bool found = false;
+    for (Registration *reg = b->registrations; reg; reg = reg->next) {
+        if (!reg->path || strcmp(reg->path, path)) continue;
+        if (!introspect && !properties && strcmp(iface, reg->interface)) continue;
+        length += strlen(reg->xml);
+        found = true;
     }
     if (!found) return 0;
     if (introspect) {
-        g_string_append(xml, "</node>");
-        return sd_bus_reply_method_return(m, "s", xml->str);
+        char *xml = malloc(length);
+        if (!xml) return -ENOMEM;
+        char *pos = stpcpy(xml, "<node>");
+        for (Registration *reg = b->registrations; reg; reg = reg->next)
+            if (reg->path && !strcmp(reg->path, path)) pos = stpcpy(pos, reg->xml);
+        strcpy(pos, "</node>");
+        int r = sd_bus_reply_method_return(m, "s", xml);
+        free(xml);
+        return r;
     }
     if (properties) {
         const char *member = sd_bus_message_get_member(m);
-        const char *sig = g_str_equal(member, "Get") ? "ss" :
-            g_str_equal(member, "Set") ? "ssv" : g_str_equal(member, "GetAll") ? "s" : NULL;
+        const char *sig = !strcmp(member, "Get") ? "ss" :
+            !strcmp(member, "Set") ? "ssv" : !strcmp(member, "GetAll") ? "s" : NULL;
         if (!sig) return 0;
         if (sd_bus_message_has_signature(m, sig) <= 0)
             return sd_bus_reply_method_errorf(m, SD_BUS_ERROR_INVALID_ARGS, "Invalid property arguments");
     }
-    ScEvent *e = g_new0(ScEvent, 1);
-    e->body = read_body(m, &e->fds);
-    if (!e->body) {
-        g_free(e);
-        return sd_bus_reply_method_errorf(m, SD_BUS_ERROR_INVALID_ARGS, "Invalid arguments");
-    }
-    e->call = sd_bus_message_ref(m);
-    enqueue(b, e);
-    return 1;
+    return enqueue(b, m, 0, false);
 }
 
+/* Several matches can share an incoming signal. Give each subscriber
+ * an independent cursor before returning control to sd_bus_process. */
 static int signal_received(sd_bus_message *m, void *data, sd_bus_error *error) {
     Registration *reg = data;
-    ScEvent *e = g_new0(ScEvent, 1);
-    e->subscription = reg->id;
-    e->body = read_body(m, &e->fds);
-    if (e->body) enqueue(reg->owner, e);
-    else g_free(e);
+    sd_bus_message *copy = NULL;
+    int r = sd_bus_message_new_signal(reg->owner->bus, &copy, "/", "scbus.Internal", "Signal");
+    if (r >= 0) r = sd_bus_message_rewind(m, true);
+    if (r >= 0) r = sd_bus_message_copy(copy, m, true);
+    if (r >= 0) r = sd_bus_message_seal(copy, 1, 0);
+    if (r >= 0) enqueue(reg->owner, copy, reg->id, false);
+    sd_bus_message_unref(copy);
     return 0;
 }
 
-guint scbus_subscribe(ScBus *b, const char *sender, const char *path,
+unsigned scbus_subscribe(ScBus *b, const char *sender, const char *path,
         const char *interface, const char *member) {
-    g_autoptr(GMutexLocker) lock = g_mutex_locker_new(&b->lock);
-    Registration *reg = g_new0(Registration, 1);
+    LOCK_BUS(b);
+    Registration *reg = calloc(1, sizeof(*reg));
+    if (!reg) return 0;
     if (sd_bus_match_signal(b->bus, &reg->slot, sender, path, interface, member,
                             signal_received, reg) < 0) {
         free_registration(reg);
@@ -379,11 +463,12 @@ guint scbus_subscribe(ScBus *b, const char *sender, const char *path,
 }
 
 static void owner_event(Registration *reg, const char *owner) {
-    ScEvent *e = g_new0(ScEvent, 1);
-    e->subscription = reg->id;
-    e->watch = TRUE;
-    e->body = g_variant_ref_sink(g_variant_new("(s)", owner));
-    enqueue(reg->owner, e);
+    sd_bus_message *m = NULL;
+    int r = sd_bus_message_new_signal(reg->owner->bus, &m, "/", "scbus.Internal", "Owner");
+    if (r >= 0) r = sd_bus_message_append(m, "s", owner);
+    if (r >= 0) r = sd_bus_message_seal(m, 1, 0);
+    if (r >= 0) enqueue(reg->owner, m, reg->id, true);
+    sd_bus_message_unref(m);
 }
 
 static int initial_owner(sd_bus_message *m, void *data, sd_bus_error *error) {
@@ -391,7 +476,7 @@ static int initial_owner(sd_bus_message *m, void *data, sd_bus_error *error) {
     const char *owner = NULL;
     if (!sd_bus_message_is_method_error(m, NULL)) sd_bus_message_read(m, "s", &owner);
     owner_event(reg, owner ? owner : "");
-    reg->initialized = TRUE;
+    reg->initialized = true;
     return 1;
 }
 
@@ -406,13 +491,19 @@ static int changed_owner(sd_bus_message *m, void *data, sd_bus_error *error) {
     return 0;
 }
 
-guint scbus_watch(ScBus *b, const char *name) {
-    g_autoptr(GMutexLocker) lock = g_mutex_locker_new(&b->lock);
-    Registration *reg = g_new0(Registration, 1);
-    g_autofree char *match = g_strdup_printf("type='signal',sender='org.freedesktop.DBus',"
+unsigned scbus_watch(ScBus *b, const char *name) {
+    LOCK_BUS(b);
+    Registration *reg = calloc(1, sizeof(*reg));
+    if (!reg) return 0;
+    char *match;
+    if (asprintf(&match, "type='signal',sender='org.freedesktop.DBus',"
         "path='/org/freedesktop/DBus',interface='org.freedesktop.DBus',"
-        "member='NameOwnerChanged',arg0='%s'", name);
+        "member='NameOwnerChanged',arg0='%s'", name) < 0) {
+        free(reg);
+        return 0;
+    }
     int r = sd_bus_add_match(b->bus, &reg->slot, match, changed_owner, reg);
+    free(match);
     if (r >= 0) r = sd_bus_call_method_async(b->bus, &reg->initial, "org.freedesktop.DBus",
         "/org/freedesktop/DBus", "org.freedesktop.DBus", "GetNameOwner",
         initial_owner, reg, "s", name);
@@ -422,4 +513,3 @@ guint scbus_watch(ScBus *b, const char *name) {
     }
     return install(b, reg);
 }
-#endif

@@ -35,7 +35,7 @@ final class Connection private (
     scope: Scope,
     allowZIODebug: Boolean
 ) extends AutoCloseable:
-  import NativeValue.{child, cstring, mapChildren, release, take, text, tuple}
+  import NativeValue.{cstring, mapChildren, release, take, text, tuple}
 
   private val gate = new Object
   private var open = true
@@ -240,7 +240,7 @@ final class Connection private (
         val body = Transport.scbus_event_body(event)
         val isPropertyCall = interface == "org.freedesktop.DBus.Properties"
         val targetInterface =
-          if isPropertyCall then child(body, 0)(summon[Codec[String]].read)
+          if isPropertyCall then NativeValue.propertyField(body, 0)
           else interface
         val entry = this.gate
           .synchronized(this.exports.get((path, targetInterface)))
@@ -254,7 +254,11 @@ final class Connection private (
           )
         if isPropertyCall then
           lists = new MessageFDs(Transport.scbus_event_fds(event))
-          ZIO.attemptBlocking(this.propertyCall(entry, member, body, lists))
+          ZIO.attemptBlocking(
+            NativeValue.response(event)(
+              this.propertyCall(entry, member, body, lists)
+            )
+          )
         else
           val method = entry.definition.methods
             .find(_.name == member)
@@ -268,10 +272,12 @@ final class Connection private (
               method.output.signature
             )
           then
-            lists = new MessageFDs(Transport.scbus_event_fds(event), server = true)
+            lists =
+              new MessageFDs(Transport.scbus_event_fds(event), server = true)
           method.invoke(
             entry.service,
             UniqueName.literal(text(Transport.scbus_event_sender(event))),
+            event,
             body,
             lists
           )
@@ -327,9 +333,9 @@ final class Connection private (
       member: String,
       body: Handle,
       lists: MessageFDs
-  ): Handle =
+  ): Encoded =
     def property: Property[DBusInterface] =
-      val name = child(body, 1)(summon[Codec[String]].read)
+      val name = NativeValue.propertyField(body, 1)
       entry.definition.properties.find(_.name == name).getOrElse {
         throw DBusException(
           DBusError.Remote("org.freedesktop.DBus.Error.UnknownProperty", name)
@@ -340,33 +346,19 @@ final class Connection private (
       case "Get" =>
         val field = property
         val value = field.get.get.apply(entry.service)
-        release(MessageFDs.usingLists(lists)(field.codec.encode(value))) {
-          encoded =>
-            tuple(1)(_ => NativeValue.box(encoded))
-        }
+        NativeValue.propertyReply(field.codec, value, lists)
       case "Set" =>
         val field = property
-        child(body, 2) { variant =>
-          child(variant, 0) { value =>
-            val decoded = MessageFDs.usingLists(lists)(field.codec.read(value))
-            field.set.get.apply(entry.service, decoded)
-            lists.transfer()
-          }
-        }
+        val decoded = NativeValue.propertyValue(body, field.codec, lists)
+        field.set.get.apply(entry.service, decoded)
+        lists.transfer()
         Arguments.empty.encode(())
       case "GetAll" =>
-        tuple(1) { _ =>
-          NativeValue.dictionary { builder =>
-            entry.definition.properties.foreach { field =>
-              field.get.foreach { getter =>
-                val value = getter(entry.service)
-                release(MessageFDs.usingLists(lists)(field.codec.encode(value))) {
-                  encoded => NativeValue.addEntry(builder, field.name, encoded)
-                }
-              }
-            }
-          }
-        }
+        NativeValue.properties(
+          entry.definition.properties,
+          entry.service,
+          lists
+        )
       case _ =>
         throw DBusException(
           DBusError.Remote("org.freedesktop.DBus.Error.UnknownMethod", member)
@@ -616,7 +608,9 @@ final class Connection private (
       )
     }
     if listener.id == 0.toUInt then
-      throw DBusException(DBusError.Transport(s"Cannot subscribe to ${signal.name}"))
+      throw DBusException(
+        DBusError.Transport(s"Cannot subscribe to ${signal.name}")
+      )
     this.subscriptions(listener.id) = listener
     listener
   }
@@ -630,12 +624,20 @@ final class Connection private (
     val arguments = signal.arguments.asInstanceOf[Arguments[Any]]
     try
       MessageFDs.scoped() { lists =>
-        release(MessageFDs.usingLists(lists)(arguments.encode(value))) { body =>
-          this.withHandle { bus =>
+        this.withHandle { bus =>
+          release(
+            MessageFDs.usingLists(lists)(
+              NativeValue.signal(bus, path.value, interface, signal.name)(
+                arguments.encode(value)
+              )
+            )
+          ) { body =>
             Zone {
               val problem = stackalloc[CString]()
               !problem = null
-              if lists.outgoing != null && Transport.scbus_supports_fds(bus) == 0
+              if lists.outgoing != null && Transport.scbus_supports_fds(
+                  bus
+                ) == 0
               then
                 throw DBusException(
                   DBusError.Transport("UnixFD passing was not negotiated")
@@ -749,17 +751,31 @@ final class Connection private (
       then new MessageFDs(null)
       else null
     try
-      release(MessageFDs.usingLists(lists)(input.encode(value))) { body =>
-        DecodingFailure.expose {
-          release(this.callNative(address, interface, method, body, lists)) {
-            reply =>
-              val result = MessageFDs.usingLists(lists)(output.decode(reply))
-              if lists != null then lists.transfer()
-              result
+      this.withRequest(address, interface, method, lists)(input.encode(value)) {
+        body =>
+          DecodingFailure.expose {
+            release(this.callNative(address, interface, method, body, lists)) {
+              reply =>
+                val result = MessageFDs.usingLists(lists)(output.decode(reply))
+                if lists != null then lists.transfer()
+                result
+            }
           }
-        }
       }
     finally if lists != null then lists.close()
+
+  private def withRequest[A](
+      address: ObjectAddress,
+      interface: String,
+      method: String,
+      lists: MessageFDs
+  )(encode: => Encoded)(use: Handle => A): A =
+    val body = MessageFDs.usingLists(lists) {
+      NativeValue.request(address, interface, method, this.withHandle[Handle])(
+        encode
+      )
+    }
+    release(body)(use)
 
   private def callNative(
       address: ObjectAddress,
@@ -776,9 +792,10 @@ final class Connection private (
         !remote = null
         val incoming = if lists == null then null else stackalloc[Handle]()
         if incoming != null then !incoming = null
-        if lists != null && lists.outgoing != null && Transport.scbus_supports_fds(
-            bus
-          ) == 0
+        if lists != null && lists.outgoing != null && Transport
+            .scbus_supports_fds(
+              bus
+            ) == 0
         then
           throw DBusException(
             DBusError.Transport("UnixFD passing was not negotiated")
@@ -884,10 +901,8 @@ final class Connection private (
         DBusError.Encoding("D-Bus signatures are limited to 255 bytes")
       )
     MessageFDs.scoped() { lists =>
-      release(
-        MessageFDs.usingLists(lists)(
-          tuple(arguments.size)(i => arguments(i).encodeValue())
-        )
+      this.withRequest(address, interface, method, lists)(
+        tuple(arguments.size)(i => arguments(i).encodeValue())
       ) { body =>
         release(this.callNative(address, interface, method, body, lists)) {
           reply =>
