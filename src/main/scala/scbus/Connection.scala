@@ -393,8 +393,11 @@ final class Connection private (
     Zone {
       Native.scbus_error(
         event,
-        cstring(Names.interface(name)),
-        cstring(message.replace('\u0000', ' '))
+        cstring(
+          if Names.validInterface(name) then name
+          else "org.freedesktop.DBus.Error.Failed"
+        ),
+        cstring(Option(message).getOrElse("").replace('\u0000', ' '))
       )
     }
 
@@ -513,22 +516,24 @@ final class Connection private (
       this.names += name.value
     }
     new Registration:
+      private var closed = false
+
       def close(): Unit = Connection.this.gate.synchronized {
-        if Connection.this.names.remove(
-            name.value
-          ) && Connection.this.open && Native.scbus_closed(
-            Connection.this.handle
-          ) == 0
-        then
-          Connection.this.call(
-            Connection.this.daemon,
-            "org.freedesktop.DBus",
-            "ReleaseName",
-            Arguments.one[String],
-            name.value,
-            Arguments.one[UInt32]
-          )
-          ()
+        if !closed && Connection.this.names.remove(name.value) then
+          closed = true
+          if Connection.this.open && Native.scbus_closed(
+              Connection.this.handle
+            ) == 0
+          then
+            Connection.this.call(
+              Connection.this.daemon,
+              "org.freedesktop.DBus",
+              "ReleaseName",
+              Arguments.one[String],
+              name.value,
+              Arguments.one[UInt32]
+            )
+            ()
       }
 
   def `export`[A <: DBusInterface](path: ObjectPath, service: A)(using
@@ -953,6 +958,13 @@ final class Connection private (
   ): Vector[Variant] =
     Names.interface(interface)
     Names.member(method)
+    // Each argument contributes at least one ASCII byte to the wire signature.
+    if arguments.size > Signature.maxBytes ||
+        arguments.iterator.map(_.signature.value.length).sum > Signature.maxBytes
+    then
+      throw DBusException(
+        DBusError.Encoding("D-Bus signatures are limited to 255 bytes")
+      )
     MessageFDs.scoped() { lists =>
       release(
         MessageFDs.usingLists(lists)(

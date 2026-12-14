@@ -12,6 +12,7 @@ trait TestFeatures extends DBusInterface:
   @DBusMethod def record(): (String, Int)
   @DBusMethod def echo(fds: Vector[UnixFD]): Task[DBusResults[(UnixFD, Int)]]
   @DBusMethod def reject(fd: UnixFD): Unit
+  @DBusMethod def invalidError(): Unit
   @DBusMethod def relay(value: Variant): Variant
   @DBusProperty(access = PropertyAccess.ReadWrite)
   def writer: UnixFD
@@ -58,6 +59,37 @@ object BusFeaturesTest extends ZIOAppDefault:
       ZIO.yieldNow.as(DBusResults((fds.last.duplicate(), fds.size)))
     def reject(fd: UnixFD): Unit =
       throw DBusException(DBusError.Remote("org.example.Rejected", "rejected"))
+    def invalidError(): Unit =
+      throw DBusException(DBusError.Remote("BadName", "invalid name"))
+
+  private def checkArguments(client: Connection, address: ObjectAddress): Unit =
+    def expectEncoding(operation: => Any): Unit =
+      try
+        operation
+        assert(false, "Expected a local encoding error")
+      catch
+        case e: DBusException => assert(e.error.isInstanceOf[DBusError.Encoding])
+
+    val fields = Arguments.fields(Vector(Codec.untyped(summon[Codec[Int]])))
+    for values <- Vector(Vector.empty[Int], Vector(1, 2)) do
+      expectEncoding {
+        client.call(
+          address,
+          this.name.value,
+          "user",
+          fields,
+          values,
+          Arguments.empty
+        )
+      }
+    val oversized = Vector(
+      Vector.fill(256)(Variant(1)),
+      Vector.fill(128)(Variant(Vector(1)))
+    )
+    for args <- oversized do
+      expectEncoding {
+        client.callDynamic(address, this.name.value, "user", args)
+      }
 
   private def check(app: DBusApplication): Unit =
     val client = app.openSession()
@@ -77,6 +109,16 @@ object BusFeaturesTest extends ZIOAppDefault:
 
     val address = ObjectAddress(this.name, this.path)
     val proxy = client.buildProxy[TestFeatures](address)()
+    this.checkArguments(client, address)
+    try
+      proxy.invalidError()
+      assert(false, "Expected a remote error")
+    catch
+      case e: DBusException =>
+        e.error match
+          case DBusError.Remote("org.freedesktop.DBus.Error.Failed", message) =>
+            assert(message.contains("invalid name"))
+          case _ => throw e
     assert(proxy.user().values == ("alice", 42))
     assert(proxy.record() == ("alice", 42))
     val replies =
@@ -122,6 +164,12 @@ object BusFeaturesTest extends ZIOAppDefault:
     }
 
     claim.close()
+    assert(events.poll(5, TimeUnit.SECONDS) == NameEvent.Vanished)
+    val reclaimed = server.claimName(this.name)
+    assert(events.poll(5, TimeUnit.SECONDS) == appeared)
+    claim.close()
+    assert(client.introspect(address).contains(this.name.value))
+    reclaimed.close()
     assert(events.poll(5, TimeUnit.SECONDS) == NameEvent.Vanished)
     val replacement = app.openSession()
     replacement.claimName(this.name)

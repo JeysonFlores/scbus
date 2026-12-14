@@ -40,11 +40,12 @@ private[scbus] object Names:
     )
     value
 
+  def validInterface(value: String): Boolean =
+    value != null && value.length <= 255 &&
+      interfacePattern.matcher(value).matches()
+
   def interface(value: String): String =
-    require(
-      value.length <= 255 && interfacePattern.matcher(value).matches(),
-      s"Invalid D-Bus interface: $value"
-    )
+    require(validInterface(value), s"Invalid D-Bus interface: $value")
     value
 
 final class Signal[A] private (

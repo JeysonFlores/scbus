@@ -263,6 +263,12 @@ final class Arguments[A] private[scbus] (
 
   private[scbus] def encode(value: A): Handle =
     val fields = this.unpack(value)
+    if fields.size != this.codecs.size then
+      throw DBusException(
+        DBusError.Encoding(
+          s"Expected ${this.codecs.size} arguments, received ${fields.size}"
+        )
+      )
     NativeValue.tuple(this.codecs.size)(i => this.codecs(i).encode(fields(i)))
 
   private[scbus] def decode(body: Handle): A =
@@ -375,10 +381,11 @@ object UInt64:
 final case class Signature private (value: String)
 
 object Signature:
+  private[scbus] val maxBytes = 255
   private[scbus] val basic = "ybnqiuxtdsogh"
 
   def literal(value: String): Signature =
-    require(value.length <= 255, "D-Bus signatures are limited to 255 bytes")
+    require(value.length <= maxBytes, "D-Bus signatures are limited to 255 bytes")
     this.validate(value)
     new Signature(value)
 
