@@ -140,7 +140,7 @@ trait DBusInterface:
   private var objectBinding: Option[ObjectBinding] = None
 
   private[scbus] final def attach(binding: ObjectBinding): Unit =
-    this.synchronized {
+    synchronized {
       if this.objectBinding.nonEmpty then
         throw DBusException(
           DBusError.Lifecycle("The service is already exported")
@@ -148,7 +148,7 @@ trait DBusInterface:
       this.objectBinding = Some(binding)
     }
 
-  private[scbus] final def detach(token: AnyRef): Unit = this.synchronized {
+  private[scbus] final def detach(token: AnyRef): Unit = synchronized {
     if this.objectBinding.exists(_.token eq token) then
       this.objectBinding = None
   }
@@ -187,7 +187,7 @@ trait DBusInterface:
   protected final def propertyChanged(interface: String, name: String): Unit =
     this.binding.propertyChanged(interface, name)
 
-  private def binding: ObjectBinding = this.synchronized {
+  private def binding: ObjectBinding = synchronized {
     this.objectBinding.getOrElse(
       throw DBusException(DBusError.Lifecycle("The service is not exported"))
     )

@@ -78,7 +78,7 @@ final class Connection private (
         )
         // Queue only decoded resources, not the entire sender's FD list.
         if lists != null then lists.releaseIncoming()
-        this.synchronized {
+        synchronized {
           if this.active then
             if this.pending.size >= 1024 then
               System.err.println(
@@ -105,14 +105,14 @@ final class Connection private (
         next = this.takeNext()
 
     // Reset the drain flag under the same lock as enqueue so an arrival can start a new drain.
-    private def takeNext(): Option[(A, MessageFDs)] = this.synchronized {
+    private def takeNext(): Option[(A, MessageFDs)] = synchronized {
       if this.active && this.pending.nonEmpty then Some(this.pending.dequeue())
       else
         this.draining = false
         None
     }
 
-    def deactivate(): Unit = this.synchronized {
+    def deactivate(): Unit = synchronized {
       this.active = false
       this.pending.foreach { (_, lists) => if lists != null then lists.close() }
       this.pending.clear()

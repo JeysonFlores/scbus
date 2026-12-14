@@ -12,7 +12,7 @@ final class Variant private (
 ) extends AutoCloseable:
   private var closed = false
 
-  override def close(): Unit = this.synchronized {
+  override def close(): Unit = synchronized {
     if !closed && descriptors.nonEmpty then
       closed = true
       descriptors.foreach(_.close())
@@ -21,7 +21,7 @@ final class Variant private (
   private def requireOpen(): Unit =
     if closed then throw new IllegalStateException("Closed descriptor variant")
 
-  def duplicate(): Variant = this.synchronized {
+  def duplicate(): Variant = synchronized {
     requireOpen()
     if descriptors.isEmpty then new Variant(signature, tokens, Vector.empty)
     else Variant.snapshot(signature)(this.replay)
@@ -33,7 +33,7 @@ final class Variant private (
       use: A => B
   ): B =
     MessageFDs.scoped() { scope =>
-      val result = this.synchronized {
+      val result = synchronized {
         requireOpen()
         DecodingFailure.expose {
           if codec.signature != signature.value then
@@ -47,7 +47,7 @@ final class Variant private (
       use(result)
     }
 
-  private def replay(out: Output): Unit = this.synchronized {
+  private def replay(out: Output): Unit = synchronized {
     requireOpen()
     tokens.foreach { token =>
       token.t match

@@ -348,14 +348,14 @@ final class Variant private (
 ) extends AutoCloseable:
   private var closed = false
 
-  override def close(): Unit = this.synchronized {
+  override def close(): Unit = synchronized {
     if this.descriptors != null then
       Native.g_object_unref(this.descriptors)
       this.descriptors = null
       this.closed = true
   }
 
-  def duplicate(): Variant = this.synchronized {
+  def duplicate(): Variant = synchronized {
     this.requireOpen()
     new Variant(this.signature, this.contents, this.retainDescriptors())
   }
@@ -374,7 +374,7 @@ final class Variant private (
   private[scbus] def decode[A, B](codec: Codec[A], transfer: Boolean)(
       use: A => B
   ): B =
-    val incoming = this.synchronized {
+    val incoming = synchronized {
       this.requireOpen()
       this.retainDescriptors()
     }
@@ -388,7 +388,7 @@ final class Variant private (
       use(result)
     }
 
-  private[scbus] def encodeValue(): Handle = this.synchronized {
+  private[scbus] def encodeValue(): Handle = synchronized {
     this.requireOpen()
     if this.descriptors == null then this.restore()
     else

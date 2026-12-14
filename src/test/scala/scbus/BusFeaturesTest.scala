@@ -35,19 +35,19 @@ object BusFeaturesTest extends ZIOAppDefault:
 
   private class Service extends TestFeatures:
     private var snapshot: Option[Variant] = None
-    def boxed: Variant = this.synchronized { this.snapshot.get }
-    def boxed_=(value: Variant): Unit = this.synchronized {
+    def boxed: Variant = synchronized { this.snapshot.get }
+    def boxed_=(value: Variant): Unit = synchronized {
       this.snapshot.foreach(_.close())
       this.snapshot = Some(value)
     }
     private var stored: Option[UnixFD] = None
-    def writer: UnixFD = this.synchronized { this.stored.get }
-    def writer_=(value: UnixFD): Unit = this.synchronized {
+    def writer: UnixFD = synchronized { this.stored.get }
+    def writer_=(value: UnixFD): Unit = synchronized {
       this.stored.foreach(_.close())
       this.stored = Some(value)
       this.propertyChanged("org.example.Features", "writer")
     }
-    def clear(): Unit = this.synchronized {
+    def clear(): Unit = synchronized {
       this.stored.foreach(_.close())
       this.stored = None
       this.snapshot.foreach(_.close())
