@@ -287,17 +287,14 @@ final class Connection private (
     val event = Native.scbus_poll(this.handle)
     if event != null then
       val subscription = Native.scbus_event_subscription(event)
-      if Native.scbus_event_is_watch(event) != 0 then
+      val isWatch = Native.scbus_event_is_watch(event) != 0
+      if isWatch || subscription != 0.toUInt then
         try
-          this.gate
-            .synchronized(this.watches.get(subscription))
-            .foreach(_.offer(event))
-        finally Native.scbus_event_free(event)
-      else if subscription != 0.toUInt then
-        try
-          this.gate
-            .synchronized(this.subscriptions.get(subscription))
-            .foreach(_.offer(event))
+          val listener = this.gate.synchronized {
+            if isWatch then this.watches.get(subscription)
+            else this.subscriptions.get(subscription)
+          }
+          listener.foreach(_.offer(event))
         finally Native.scbus_event_free(event)
       else
         this.forkDispatch(

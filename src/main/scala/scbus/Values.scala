@@ -379,10 +379,10 @@ object Signature:
 
   def literal(value: String): Signature =
     require(value.length <= 255, "D-Bus signatures are limited to 255 bytes")
-    this.split(value)
+    this.validate(value)
     new Signature(value)
 
-  private[scbus] def split(value: String): Vector[String] =
+  private def validate(value: String): Unit =
     def fail(): Nothing = throw new IllegalArgumentException(
       s"Invalid D-Bus signature: $value"
     )
@@ -392,8 +392,7 @@ object Signature:
         case code if this.basic.contains(code) || code == 'v' => index + 1
         case 'a' if value.lift(index + 1).contains('{') =>
           val key = index + 2
-          if !value.lift(key).exists(this.basic.contains(_)) || arrays >= 32
-          then fail()
+          if !value.lift(key).exists(this.basic.contains(_)) then fail()
           val end = complete(key + 1, arrays + 1, structs + 1)
           if !value.lift(end).contains('}') then fail()
           end + 1
@@ -404,13 +403,8 @@ object Signature:
             end = complete(end, arrays, structs + 1)
           end + 1
         case _ => fail()
-    val result = Vector.newBuilder[String]
     var index = 0
-    while index < value.length do
-      val end = complete(index, 0, 0)
-      result += value.substring(index, end)
-      index = end
-    result.result()
+    while index < value.length do index = complete(index, 0, 0)
 
 /** An independent snapshot. Close snapshots containing Unix descriptors. Each
   * call to as returns independently owned descriptors.
@@ -502,7 +496,8 @@ object Variant:
 
   private[scbus] def fromNative(value: Handle): Variant =
     val signature = NativeValue.text(Native.g_variant_get_type_string(value))
-    if !MessageFDs.possible(signature) then this.snapshot(value, null)
+    if !MessageFDs.possible(signature) then
+      this.snapshot(value, null, signature)
     else
       val context = MessageFDs.current
       MessageFDs.scoped() { local =>
@@ -511,16 +506,24 @@ object Variant:
         if copy == null then
           throw new DecodingFailure("Invalid or unavailable variant descriptor")
         val result =
-          NativeValue.release(copy)(body => this.snapshot(body, local))
+          NativeValue.release(copy)(body =>
+            this.snapshot(body, local, signature)
+          )
         if context != null && result.descriptors != null then
           context.own(result)
         result
       }
 
   private def snapshot(value: Handle, lists: MessageFDs): Variant =
-    val signature = Signature.literal(
-      NativeValue.text(Native.g_variant_get_type_string(value))
-    )
+    val signature = NativeValue.text(Native.g_variant_get_type_string(value))
+    this.snapshot(value, lists, signature)
+
+  private def snapshot(
+      value: Handle,
+      lists: MessageFDs,
+      wireType: String
+  ): Variant =
+    val signature = Signature.literal(wireType)
     // Snapshot the serialized bytes while the borrowed variant is alive.
     val size = Native.g_variant_get_size(value)
     if size > Int.MaxValue.toUSize then
