@@ -20,7 +20,7 @@ With this library you can build D-Bus services and clients using Scala Native. T
 You can choose between two backends: `glib` & `libsystemd` (`sd-bus`). GLib was the original implementation, the systemd backend was added later since I was looking for ways to improve the performance of this library.
 
 #### libsytemd
-This backend has an overall better performance in both memory and CPU usage. The `Codec` layer can have slightly higher overhead than GLib's, specially for high-complex data structures (nested structs with Enums, Maps, Tuples, Arrays). Also note that this backend will only work on those Linux distros that ship with Systemd (like Void, Alpine or Gentoo).
+This backend has an overall better performance in both memory and CPU usage. The `Codec` layer can have slightly higher overhead than GLib's, specially for high-complex data structures (nested structs with Enums, Maps, Tuples, Arrays). Also note that this backend will only work on those Linux distros that ship with Systemd (unlike Void, Alpine or Gentoo).
 
 I strongly suggest to use this backend as the default one if you're building an application for a specific platform that uses systemd and your application does not transport highly complex and nested data between servers and clients (if you're building D-Bus services you probably know that's not a good practice)
 
