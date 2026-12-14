@@ -4,8 +4,10 @@ import scala.collection.mutable.ArrayBuffer
 import scala.scalanative.posix.unistd
 
 /** An owned Unix descriptor. Clients retain their inputs and own their results.
-  * Server parameters and returned descriptors are closed after dispatch. Return
-  * a duplicate to keep using a server-owned descriptor.
+  * Method parameters and returned descriptors are closed after dispatch.
+  * Property getters and signal emitters keep ownership. Successful setters own
+  * their inputs. Signal and property observers borrow values for the callback.
+  * Use duplicate() to keep an independent copy.
   */
 final class UnixFD private (private var descriptor: Int) extends AutoCloseable:
   def value: Int = this.synchronized {
@@ -39,7 +41,7 @@ object UnixFD:
       val context = MessageFDs.current
       if context == null then
         throw DBusException(
-          DBusError.Encoding("UnixFD requires a typed method call or reply")
+          DBusError.Encoding("UnixFD requires a message descriptor list")
         )
       val index = context.append(value)
       Native.g_variant_ref_sink(Native.g_variant_new_handle(index))
@@ -54,6 +56,14 @@ object UnixFD:
   */
 private[scbus] object MessageFDs:
   private val local = new ThreadLocal[MessageFDs]
+  def possible(signature: String): Boolean =
+    signature.contains('h') || signature.contains('v')
+
+  def scoped[A](incoming: Handle = null)(op: MessageFDs => A): A =
+    val lists = new MessageFDs(incoming)
+    try op(lists)
+    finally lists.close()
+
   def current: MessageFDs = this.local.get()
   def usingLists[A](lists: MessageFDs)(op: => A): A =
     if lists == null then op
@@ -68,12 +78,29 @@ private[scbus] final class MessageFDs(
     server: Boolean = false
 ) extends AutoCloseable:
   var outgoing: Handle = null
-  private val owned = ArrayBuffer.empty[UnixFD]
+  private val owned = ArrayBuffer.empty[AutoCloseable]
+
+  def own(value: AutoCloseable): Unit = this.owned += value
+
+  def outputList: Handle =
+    if this.outgoing == null then this.outgoing = Native.g_unix_fd_list_new()
+    this.outgoing
+
+  def takeOutput(): Handle =
+    val result = this.outgoing
+    this.outgoing = null
+    result
+
+  def encodeVariant(value: Variant, body: Handle, descriptors: Handle): Handle =
+    if this.server then this.own(value)
+    val copy = Native.scbus_remap_handles(body, descriptors, this.outputList)
+    if copy == null then
+      throw DBusException(DBusError.Encoding("Cannot copy variant descriptors"))
+    copy
 
   def append(fd: UnixFD): Int =
     if this.server then this.owned += fd
-    if this.outgoing == null then this.outgoing = Native.g_unix_fd_list_new()
-    val index = Native.g_unix_fd_list_append(this.outgoing, fd.value, null)
+    val index = Native.g_unix_fd_list_append(this.outputList, fd.value, null)
     if index < 0 then
       throw DBusException(DBusError.Encoding("Cannot duplicate UnixFD"))
     index
@@ -91,10 +118,13 @@ private[scbus] final class MessageFDs(
   // Transfer ownership only after every output has decoded successfully.
   def transfer(): Unit = this.owned.clear()
 
+  def releaseIncoming(): Unit =
+    if this.incoming != null then Native.g_object_unref(this.incoming)
+    this.incoming = null
+
   override def close(): Unit =
     this.owned.foreach(_.close())
     this.owned.clear()
-    if this.incoming != null then Native.g_object_unref(this.incoming)
+    this.releaseIncoming()
     if this.outgoing != null then Native.g_object_unref(this.outgoing)
-    this.incoming = null
     this.outgoing = null

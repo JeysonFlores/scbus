@@ -1,3 +1,4 @@
+#include <string.h>
 #include <gio/gio.h>
 #include <fcntl.h>
 
@@ -30,6 +31,7 @@ typedef struct {
     char *interface;
     char *member;
     GVariant *body;
+    GUnixFDList *signal_fds;
     GDBusMethodInvocation *invocation;
 } ScEvent;
 
@@ -44,6 +46,7 @@ void scbus_event_free(ScEvent *event) {
     g_free(event->interface);
     g_free(event->member);
     g_clear_pointer(&event->body, g_variant_unref);
+    g_clear_object(&event->signal_fds);
     g_clear_object(&event->invocation);
     g_free(event);
 }
@@ -53,6 +56,38 @@ static void report(GError *error, char **message, char **name) {
     if (message) *message = g_strdup(error->message);
     if (name) *name = g_dbus_error_get_remote_error(error);
     g_error_free(error);
+}
+
+/* GDBus matches signals by sender, path, interface and member, but passes
+ * only the body to subscribed callbacks. Associate the ancillary list with
+ * that specific body for the lifetime of the incoming signal message. The
+ * filter runs on a worker thread, callbacks run on the connection context. */
+G_LOCK_DEFINE_STATIC(signal_lists);
+static GHashTable *signal_lists;
+
+static void forget_signal(gpointer body) {
+    G_LOCK(signal_lists);
+    g_hash_table_remove(signal_lists, body);
+    if (!g_hash_table_size(signal_lists))
+        g_clear_pointer(&signal_lists, g_hash_table_unref);
+    G_UNLOCK(signal_lists);
+}
+
+static GDBusMessage *capture_signal(GDBusConnection *connection,
+        GDBusMessage *message, gboolean incoming, gpointer data) {
+    if (!incoming || g_dbus_message_get_message_type(message) != G_DBUS_MESSAGE_TYPE_SIGNAL)
+        return message;
+    GUnixFDList *fds = g_dbus_message_get_unix_fd_list(message);
+    GVariant *body = g_dbus_message_get_body(message);
+    if (body && fds && g_unix_fd_list_get_length(fds)) {
+        G_LOCK(signal_lists);
+        if (!signal_lists)
+            signal_lists = g_hash_table_new_full(NULL, NULL, (GDestroyNotify)g_variant_unref, g_object_unref);
+        g_hash_table_insert(signal_lists, g_variant_ref(body), g_object_ref(fds));
+        G_UNLOCK(signal_lists);
+        g_object_set_data_full(G_OBJECT(message), "scbus-signal-body", body, forget_signal);
+    }
+    return message;
 }
 
 ScBus *scbus_open(int system, char **message) {
@@ -83,6 +118,7 @@ ScBus *scbus_open(int system, char **message) {
     g_atomic_ref_count_init(&bus->refs);
     bus->context = context;
     bus->bus = connection;
+    g_dbus_connection_add_filter(connection, capture_signal, NULL, NULL);
     g_mutex_init(&bus->poll_entry);
     g_mutex_init(&bus->context_lock);
     return bus;
@@ -167,6 +203,12 @@ static void signal_received(GDBusConnection *connection, const char *sender,
     ScSubscription *subscription = data;
     ScEvent *event = g_new0(ScEvent, 1);
     event->subscription = subscription->id;
+    G_LOCK(signal_lists);
+    if (signal_lists) {
+        GUnixFDList *fds = g_hash_table_lookup(signal_lists, body);
+        if (fds) event->signal_fds = g_object_ref(fds);
+    }
+    G_UNLOCK(signal_lists);
     event->body = g_variant_ref(body);
     g_queue_push_tail(&subscription->owner->events, event);
 }
@@ -253,6 +295,8 @@ int scbus_supports_fds(ScBus *bus) {
 }
 
 GUnixFDList *scbus_event_fds(ScEvent *event) {
+    if (event->subscription)
+        return event->signal_fds ? g_object_ref(event->signal_fds) : NULL;
     GDBusMessage *message = g_dbus_method_invocation_get_message(event->invocation);
     GUnixFDList *fds = g_dbus_message_get_unix_fd_list(message);
     return fds ? g_object_ref(fds) : NULL;
@@ -280,10 +324,14 @@ GVariant *scbus_call(ScBus *bus, const char *destination, const char *path,
 }
 
 int scbus_emit(ScBus *bus, const char *path, const char *interface,
-        const char *member, GVariant *body, char **message) {
+        const char *member, GVariant *body, GUnixFDList *fds, char **message) {
     GError *error = NULL;
-    gboolean sent = g_dbus_connection_emit_signal(bus->bus, NULL,
-        path, interface, member, body, &error);
+    GDBusMessage *signal = g_dbus_message_new_signal(path, interface, member);
+    g_dbus_message_set_body(signal, body);
+    if (fds) g_dbus_message_set_unix_fd_list(signal, fds);
+    gboolean sent = g_dbus_connection_send_message(bus->bus, signal,
+        G_DBUS_SEND_MESSAGE_FLAGS_NONE, NULL, &error);
+    g_object_unref(signal);
     report(error, message, NULL);
     return sent;
 }
@@ -311,4 +359,50 @@ GVariantBuilder *scbus_dict_new(void) {
 
 void scbus_dict_add(GVariantBuilder *builder, const char *key, GVariant *value) {
     g_variant_builder_add(builder, "{sv}", key, value);
+}
+
+/* A handle is an index into one message's FD list. Rebuild only branches
+ * that could contain handles, including handles hidden inside variants.
+ * Repeated references to an index share one entry in the destination. */
+static GVariant *remap_handles(GVariant *value, GUnixFDList *source,
+        GUnixFDList *target, GHashTable *indices) {
+    if (g_variant_is_of_type(value, G_VARIANT_TYPE_HANDLE)) {
+        gint index = g_variant_get_handle(value);
+        if (!source || index < 0 || index >= g_unix_fd_list_get_length(source))
+            return NULL;
+        gpointer key = GINT_TO_POINTER(index);
+        gpointer mapped = g_hash_table_lookup(indices, key);
+        if (!mapped) {
+            const gint *fds = g_unix_fd_list_peek_fds(source, NULL);
+            gint dest = g_unix_fd_list_append(target, fds[index], NULL);
+            if (dest < 0) return NULL;
+            mapped = GINT_TO_POINTER(dest + 1);
+            g_hash_table_insert(indices, key, mapped);
+        }
+        return g_variant_ref_sink(g_variant_new_handle(GPOINTER_TO_INT(mapped) - 1));
+    }
+    if (!strpbrk(g_variant_get_type_string(value), "hv"))
+        return g_variant_ref(value);
+    GVariantBuilder builder;
+    g_variant_builder_init(&builder, g_variant_get_type(value));
+    gsize size = g_variant_n_children(value);
+    for (gsize i = 0; i < size; i++) {
+        GVariant *child = g_variant_get_child_value(value, i);
+        GVariant *copy = remap_handles(child, source, target, indices);
+        g_variant_unref(child);
+        if (!copy) {
+            g_variant_builder_clear(&builder);
+            return NULL;
+        }
+        g_variant_builder_add_value(&builder, copy);
+        g_variant_unref(copy);
+    }
+    return g_variant_ref_sink(g_variant_builder_end(&builder));
+}
+
+GVariant *scbus_remap_handles(GVariant *value, GUnixFDList *source, GUnixFDList *target) {
+    GHashTable *indices = g_hash_table_new(NULL, NULL);
+    GVariant *result = remap_handles(value, source, target, indices);
+    g_hash_table_unref(indices);
+    return result;
 }

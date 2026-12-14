@@ -412,21 +412,69 @@ object Signature:
       index = end
     result.result()
 
-/** Holds a runtime-typed D-Bus value without retaining a native reference. */
+/** An independent snapshot. Close snapshots containing Unix descriptors. Each
+  * call to as returns independently owned descriptors.
+  */
 final class Variant private (
     val signature: Signature,
-    private val contents: Array[Byte]
-):
-  def as[A](using codec: Codec[A]): A =
-    DecodingFailure.expose(NativeValue.release(this.encodeValue())(codec.read))
+    private val contents: Array[Byte],
+    private var descriptors: Handle
+) extends AutoCloseable:
+  private var closed = false
 
-  private[scbus] def encodeValue(): Handle =
-    if this.signature.value.contains('h') then
-      throw DBusException(
-        DBusError.Encoding(
-          "Variant snapshots cannot carry Unix file descriptors"
+  override def close(): Unit = this.synchronized {
+    if this.descriptors != null then
+      Native.g_object_unref(this.descriptors)
+      this.descriptors = null
+      this.closed = true
+  }
+
+  def duplicate(): Variant = this.synchronized {
+    this.requireOpen()
+    new Variant(this.signature, this.contents, this.retainDescriptors())
+  }
+
+  private def requireOpen(): Unit =
+    if this.closed then
+      throw new IllegalStateException("Closed descriptor variant")
+
+  private def retainDescriptors(): Handle =
+    if this.descriptors == null then null
+    else Native.g_object_ref(this.descriptors)
+
+  def as[A](using codec: Codec[A]): A =
+    this.decode(codec, transfer = true)(identity)
+
+  private[scbus] def decode[A, B](codec: Codec[A], transfer: Boolean)(
+      use: A => B
+  ): B =
+    val incoming = this.synchronized {
+      this.requireOpen()
+      this.retainDescriptors()
+    }
+    MessageFDs.scoped(incoming) { lists =>
+      val result = DecodingFailure.expose {
+        MessageFDs.usingLists(lists)(
+          NativeValue.release(this.restore())(codec.read)
         )
+      }
+      if transfer then lists.transfer()
+      use(result)
+    }
+
+  private[scbus] def encodeValue(): Handle = this.synchronized {
+    this.requireOpen()
+    if this.descriptors == null then this.restore()
+    else
+      val lists = MessageFDs.current
+      if lists == null then
+        throw DBusException(DBusError.Encoding("Missing descriptor context"))
+      NativeValue.release(this.restore())(body =>
+        lists.encodeVariant(this, body, this.descriptors)
       )
+  }
+
+  private def restore(): Handle =
     Zone {
       val data = if this.contents.isEmpty then null else this.contents.at(0)
       Native.g_variant_ref_sink(
@@ -440,18 +488,39 @@ final class Variant private (
 
 object Variant:
   def apply[A](value: A)(using codec: Codec[A]): Variant =
-    DecodingFailure.expose(
-      NativeValue.release(codec.encode(value))(this.fromNative)
-    )
+    if !MessageFDs.possible(codec.signature) then
+      NativeValue.release(codec.encode(value))(body =>
+        this.snapshot(body, null)
+      )
+    else
+      MessageFDs.scoped() { lists =>
+        NativeValue.release(MessageFDs.usingLists(lists)(codec.encode(value))) {
+          body =>
+            this.snapshot(body, lists)
+        }
+      }
 
   private[scbus] def fromNative(value: Handle): Variant =
+    val signature = NativeValue.text(Native.g_variant_get_type_string(value))
+    if !MessageFDs.possible(signature) then this.snapshot(value, null)
+    else
+      val context = MessageFDs.current
+      MessageFDs.scoped() { local =>
+        val incoming = if context == null then null else context.incoming
+        val copy = Native.scbus_remap_handles(value, incoming, local.outputList)
+        if copy == null then
+          throw new DecodingFailure("Invalid or unavailable variant descriptor")
+        val result =
+          NativeValue.release(copy)(body => this.snapshot(body, local))
+        if context != null && result.descriptors != null then
+          context.own(result)
+        result
+      }
+
+  private def snapshot(value: Handle, lists: MessageFDs): Variant =
     val signature = Signature.literal(
       NativeValue.text(Native.g_variant_get_type_string(value))
     )
-    if signature.value.contains('h') then
-      throw new DecodingFailure(
-        "Variant snapshots cannot carry Unix file descriptors"
-      )
     // Snapshot the serialized bytes while the borrowed variant is alive.
     val size = Native.g_variant_get_size(value)
     if size > Int.MaxValue.toUSize then
@@ -461,7 +530,12 @@ object Variant:
       val data = Native.g_variant_get_data(value)
       if data == null then throw new DecodingFailure("Missing variant data")
       scala.scalanative.libc.string.memcpy(contents.at(0), data, size)
-    new Variant(signature, contents)
+    val descriptors =
+      if lists != null && lists.outgoing != null && Native
+          .g_unix_fd_list_get_length(lists.outgoing) > 0
+      then lists.takeOutput()
+      else null
+    new Variant(signature, contents, descriptors)
 
   given Codec[Variant] with
     val signature = "v"

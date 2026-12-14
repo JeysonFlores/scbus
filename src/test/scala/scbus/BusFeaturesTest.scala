@@ -12,6 +12,17 @@ trait TestFeatures extends DBusInterface:
   @DBusMethod def record(): (String, Int)
   @DBusMethod def echo(fds: Vector[UnixFD]): Task[DBusResults[(UnixFD, Int)]]
   @DBusMethod def reject(fd: UnixFD): Unit
+  @DBusMethod def relay(value: Variant): Variant
+  @DBusProperty(access = PropertyAccess.ReadWrite)
+  def writer: UnixFD
+  @DBusProperty(access = PropertyAccess.ReadWrite)
+  def writer_=(value: UnixFD): Unit
+  @DBusProperty(access = PropertyAccess.ReadWrite)
+  def boxed: Variant
+  @DBusProperty(access = PropertyAccess.ReadWrite)
+  def boxed_=(value: Variant): Unit
+  final val delivered =
+    this.DBusSignal[(UnixFD, Variant)](args = Array("direct", "boxed"))
 
 /** Run with tests/bus-features.sh on an isolated session bus. */
 object BusFeaturesTest extends ZIOAppDefault:
@@ -19,6 +30,28 @@ object BusFeaturesTest extends ZIOAppDefault:
   private val path = ObjectPath.literal("/org/example/features")
 
   private class Service extends TestFeatures:
+    private var snapshot: Option[Variant] = None
+    def boxed: Variant = this.synchronized { this.snapshot.get }
+    def boxed_=(value: Variant): Unit = this.synchronized {
+      this.snapshot.foreach(_.close())
+      this.snapshot = Some(value)
+    }
+    private var stored: Option[UnixFD] = None
+    def writer: UnixFD = this.synchronized { this.stored.get }
+    def writer_=(value: UnixFD): Unit = this.synchronized {
+      this.stored.foreach(_.close())
+      this.stored = Some(value)
+      this.propertyChanged("org.example.Features", "writer")
+    }
+    def clear(): Unit = this.synchronized {
+      this.stored.foreach(_.close())
+      this.stored = None
+      this.snapshot.foreach(_.close())
+      this.snapshot = None
+    }
+    def relay(value: Variant): Variant =
+      this.delivered.emit(this.writer, value)
+      value
     def user() = DBusResults(("alice", 42))
     def record() = ("alice", 42)
     def echo(fds: Vector[UnixFD]) =
@@ -32,7 +65,8 @@ object BusFeaturesTest extends ZIOAppDefault:
     val events = new LinkedBlockingQueue[NameEvent]()
     val watch = client.watchName(this.name)(event => events.put(event))
     assert(events.poll(5, TimeUnit.SECONDS) == NameEvent.Vanished)
-    server.`export`[TestFeatures](this.path, new Service)
+    val service = new Service
+    server.`export`[TestFeatures](this.path, service)
     val claim = server.claimName(this.name)
     val appeared = events.poll(5, TimeUnit.SECONDS)
     assert(appeared.isInstanceOf[NameEvent.Appeared])
@@ -67,6 +101,7 @@ object BusFeaturesTest extends ZIOAppDefault:
         assert(false)
       catch
         case e: DBusException => assert(e.error.isInstanceOf[DBusError.Remote])
+      this.checkDescriptors(client, address, service, readEnd, writeEnd)
       val (received, size) = proxy.echo(Vector(readEnd, writeEnd)).values
       try
         assert(size == 2)
@@ -113,6 +148,90 @@ object BusFeaturesTest extends ZIOAppDefault:
     idle.close()
     assert(reasons.isEmpty)
     println("Bus feature checks passed")
+
+  private def checkDescriptors(
+      client: Connection,
+      address: ObjectAddress,
+      service: Service,
+      reader: UnixFD,
+      writer: UnixFD
+  ): Unit =
+    val changes = new LinkedBlockingQueue[UnixFD]()
+    val signals = new LinkedBlockingQueue[(UnixFD, Variant)]()
+    val observer =
+      client.observeProperty[UnixFD](address, this.name.value, "writer") {
+        case PropertyChange.Updated(value) => changes.put(value.duplicate())
+        case PropertyChange.Invalidated =>
+          throw new AssertionError("Unexpected invalidation")
+      }
+    val proxy = client.buildProxy[TestFeatures](address) { on =>
+      on.delivered { (direct, boxed) =>
+        signals.put((direct.duplicate(), boxed.duplicate()))
+      }
+    }
+    def checkWriter(fd: UnixFD): Unit =
+      try
+        val byte = stackalloc[Byte]()
+        !byte = 17.toByte
+        assert(unistd.write(fd.value, byte, 1.toUSize) == 1)
+        !byte = 0.toByte
+        assert(unistd.read(reader.value, byte, 1.toUSize) == 1)
+        assert(!byte == 17.toByte)
+      finally fd.close()
+
+    try {
+      proxy.writer = writer
+      val changed = changes.poll(5, TimeUnit.SECONDS)
+      assert(changed != null, "Missing PropertiesChanged")
+      checkWriter(changed)
+      checkWriter(proxy.writer)
+      val input = Variant(writer)
+      try proxy.boxed = input
+      finally input.close()
+      def unbox(value: Variant): UnixFD =
+        try value.as[UnixFD]
+        finally value.close()
+      checkWriter(unbox(proxy.boxed))
+      val all = client.getAll(address, this.name.value)
+      try
+        checkWriter(all("writer").as[UnixFD])
+        checkWriter(unbox(all("boxed").as[Variant]))
+      finally all.values.foreach(_.close())
+
+      // Two differently positioned descriptors inside a nested snapshot.
+      val inner = Variant(writer)
+      val nested =
+        try Variant((reader, inner))
+        finally inner.close()
+      def checkNested(snapshot: Variant): Unit =
+        val (first, second) =
+          try snapshot.as[(UnixFD, Variant)]
+          finally snapshot.close()
+        first.close()
+        try checkWriter(second.as[UnixFD])
+        finally second.close()
+      try {
+        checkNested(proxy.relay(nested))
+        val boxed = Variant(nested)
+        val response =
+          try
+            client
+              .callDynamic(address, this.name.value, "relay", Vector(boxed))
+              .head
+          finally boxed.close()
+        try checkNested(response.as[Variant])
+        finally response.close()
+        for _ <- 1 to 2 do
+          val signal = signals.poll(5, TimeUnit.SECONDS)
+          assert(signal != null, "Missing delivered signal")
+          checkWriter(signal._1)
+          checkNested(signal._2)
+      } finally nested.close()
+    } finally {
+      observer.close()
+      proxy.close()
+      service.clear()
+    }
 
   def run = ZIO.scoped {
     DBusApplication.scoped.flatMap(app => ZIO.attemptBlocking(this.check(app)))

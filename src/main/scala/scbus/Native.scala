@@ -66,6 +66,7 @@ private[scbus] object Native:
   def g_unix_fd_list_get(list: Handle, index: CInt, error: Ptr[Handle]): CInt =
     extern
   def g_unix_fd_list_get_length(list: Handle): CInt = extern
+  def g_object_ref(obj: Handle): Handle = extern
   def g_object_unref(obj: Handle): Unit = extern
   def g_variant_new_handle(index: CInt): Handle = extern
   def g_variant_get_handle(value: Handle): CInt = extern
@@ -84,12 +85,18 @@ private[scbus] object Native:
       outgoing: Handle,
       incoming: Ptr[Handle]
   ): Handle = extern
+  def scbus_remap_handles(
+      value: Handle,
+      source: Handle,
+      target: Handle
+  ): Handle = extern
   def scbus_emit(
       bus: Handle,
       path: CString,
       interface: CString,
       member: CString,
       body: Handle,
+      fds: Handle,
       message: Ptr[CString]
   ): CInt = extern
   def scbus_parse(

@@ -867,6 +867,8 @@ private object ContractDerivation:
               proxy.async(proxy.set(property, args.head), args.last)
             List(
               ${ Expr(name) } -> sync,
+              // Structural assignment dispatches the encoded Scala setter name.
+              ${ Expr(scala.reflect.NameTransformer.encode(name)) } -> sync,
               ${ Expr(s"Set${accessor}Async") } -> async
             )
           }
