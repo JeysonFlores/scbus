@@ -70,7 +70,7 @@ The setting applies to all session and system connections opened by that applica
 and daemon fibers started by handlers retain their own ZIO tracking settings.
 If you extend `DBusApp`, use `override protected def allowZIODebug: Boolean = true`.
 
-However, I strongly suggest to keep this flag in `false` in the release version of an application.
+I strongly suggest to keep this flag in `false` in the release version of an application.
 
 ## Features & Examples
 
@@ -136,10 +136,6 @@ trait TransportService extends DBusInterface:
   final val changed = DBusSignal[Tuple1[Transport]](args = Array("mode"))
 ```
 
-Derivation rejects parameterized enums, cases with payloads, and duplicated names at compile time.
-
-  final val changed = DBusSignal[Tuple1[Transport]](args = Array("mode"))
-```
 Derivation rejects parameterized enums, cases with payloads, and duplicated names at compile time.
 ### DBus array and dicts mapped to Scala Map & Vector types
 
