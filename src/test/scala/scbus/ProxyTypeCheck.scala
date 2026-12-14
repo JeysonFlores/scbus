@@ -61,6 +61,20 @@ object ProxyTypeCheck:
     """) then error("Invalid D-Bus output argument names should fail")
 
     inline if typeChecks("""
+      @DBusInterfaceName("org.example.SingleResult")
+      trait SingleResult extends DBusInterface:
+        @DBusMethod def one(): DBusResults[Tuple1[Int]]
+      InterfaceDef.derived[SingleResult]()
+    """) then error("DBusResults should require multiple arguments")
+
+    inline if typeChecks("""
+      @DBusInterfaceName("org.example.ManyResults")
+      trait ManyResults extends DBusInterface:
+        @DBusMethod(out = "one") def pair(): DBusResults[(Int, Int)]
+      InterfaceDef.derived[ManyResults]()
+    """) then error("One output name cannot describe multiple arguments")
+
+    inline if typeChecks("""
       @DBusInterfaceName("org.example.VoidOutputName")
       trait VoidOutputName extends DBusInterface:
         @DBusMethod(out = "result") def clear(): zio.Task[Unit]

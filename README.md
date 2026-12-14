@@ -14,24 +14,28 @@
   </a>
 </p>
 
-
 ### Installation
+
 #### Requeriments
+
 - `libglib2.0-dev`
 - `pkg-config`
 
 Since this is a Scala Native-only library, you should have the plugin added in `project/plugins.sbt`:
+
 ```scala
 addSbtPlugin("org.scala-native" % "sbt-scala-native" % "0.5.8") /*Replace 0.5.8 with your latest stable Scala Native version */
 ```
+
 ZIO and scala-java-time are also needed as dependencies.`build.sbt`:
+
 ```scala
 import scala.sys.process._
 
 scalaVersion := "3.3.6" /* or your latest Scala version supported by Scala Native */
 enablePlugins(ScalaNativePlugin)
 
-val scbusVersion = "1.0.0" /* Check the repo for the latest release */
+val scbusVersion = "1.0.1" /* Check the repo for the latest release */
 val release = s"https://github.com/JeysonFlores/scbus/releases/download/v$scbusVersion"
 
 libraryDependencies ++= Seq(
@@ -49,21 +53,29 @@ nativeConfig ~= { config =>
     .withLinkingOptions(config.linkingOptions ++ linkFlags.split("\\s+"))
 }
 ```
+
 ## Memory concerns & performance
+
 ### ZIO handler diagnostics
-ZIO root registration causes huge memory usage during the execution of D-Bus methods and property handlers. In a production D-Bus daemon this ZIO feature is not necessary since active debugging is not something a user would do, because of this the default behaviour of this library is to skip the root registration. However, during app development and testing, being able to perform ZIO's `Fiber.dumpAll` might be useful. In order to activate this feature, you must pass the `allowZIODebug` flag to the `DBusApplication.scoped` invocation.  
+
+ZIO root registration causes huge memory usage during the execution of D-Bus methods and property handlers. In a production D-Bus daemon this ZIO feature is not necessary since active debugging is not something a user would do, because of this the default behaviour of this library is to skip the root registration. However, during app development and testing, being able to perform ZIO's `Fiber.dumpAll` might be useful. In order to activate this feature, you must pass the `allowZIODebug` flag to the `DBusApplication.scoped` invocation.
+
 ```scala
 import scbus.DBusApplication
 
 val application = DBusApplication.scoped(allowZIODebug = true)
 ```
+
 The setting applies to all session and system connections opened by that application. Other applications
 and daemon fibers started by handlers retain their own ZIO tracking settings.
 If you extend `DBusApp`, use `override protected def allowZIODebug: Boolean = true`.
 
-However, I strongly suggest to keep this flag in `false` in the release version of an application. 
+However, I strongly suggest to keep this flag in `false` in the release version of an application.
+
 ## Features & Examples
+
 ### Interface definition based on Traits
+
 ```scala
 @DBusInterfaceName("com.mycompany.myservice.myiface")
 trait MyServiceIface extends DBusInterface:
@@ -105,8 +117,11 @@ trait Foo extends DBusInterface:
   @DBusProperty(access = ReadOnly, emitsChanged = ChangePolicy.Silent)
   def connectionType: ConnectionType
 ```
+
 #### with Custom structs
+
 In order to use an Enum in a custom DBus struct, the Enum needs to use `derives Codec`:
+
 ```scala
 enum Transport derives Codec:
   case HTTPServer, Bluetooth, USB
@@ -120,9 +135,15 @@ trait TransportService extends DBusInterface:
 
   final val changed = DBusSignal[Tuple1[Transport]](args = Array("mode"))
 ```
+
+Derivation rejects parameterized enums, cases with payloads, and duplicated names at compile time.
+
+  final val changed = DBusSignal[Tuple1[Transport]](args = Array("mode"))
+```
 Derivation rejects parameterized enums, cases with payloads, and duplicated names at compile time.
 ### DBus array and dicts mapped to Scala Map & Vector types
-``` scala
+
+```scala
 final case class Task(title: String, body: String, deadline: UInt32) derives Codec /* dedaline as a Unix timestamp */
 
 @DBusInterfaceName("com.mycompany.myservice.todo")
@@ -133,8 +154,11 @@ trait TodoService extends DBusInterface:
   @DBusMethod
   def getCompletedTasksPerUser(user: String): Vector[Task] /* DBus signature: a(ssu) */
 ```
+
 ### Client & Server
+
 Once an interface is defined as a Trait, its declaration can be used to define a client or server.
+
 ```scala
 @DBusInterfaceName("com.example.Foo")
 trait Foo extends DBusInterface:
@@ -146,8 +170,11 @@ trait Foo extends DBusInterface:
 
   final val msgReceived = DBusSignal[Tuple1[String]](args = Array("msg"))
 ```
+
 #### Server
+
 For the server you need to create a class that implements the trait and override the methods, as well as define the getter/setter behaviour of your properties.
+
 ```scala
 final class FooService extends Foo:
   private var _counter = 0
@@ -158,7 +185,9 @@ final class FooService extends Foo:
     println(msg)
     this.msgReceived.emit(msg) /* emit signal to clients */
 ```
+
 Finally, you just need to create a class for your application that extends `DBusApp`, and in the `start` method override, open the session and register the interface with the server behaviour.
+
 ```scala
 object MyFooApplication extends DBusApp:
   def start(app: DBusApplication): Unit =
@@ -167,7 +196,9 @@ object MyFooApplication extends DBusApp:
     bus.claimName(WellKnownName.literal("com.example.Foo"))
     println("Foo server ready")
 ```
+
 #### Client
+
 ```scala
 object MyFooClientApplication extends ZIOAppDefault:
   def run = ZIO.scoped {
@@ -188,15 +219,74 @@ object MyFooClientApplication extends ZIOAppDefault:
     }
   }
 ```
+
+### Multiple DBus method return values
+
+This library treats multiple return types and tuples differently. Tuples are encoded / decoded as custom structs. For example a tuple of `[String, Boolean]` is represented with the DBus signature `(sb)`.  If you need to represent an actual tuple in an interface that returns multiple values you need to use the `DBusResults` type.
+
+```scala
+@DBusInterfaceName("com.example.service")
+trait Foo extends DBusInterface:
+  @DBusMethod(args = Array("name", "battery_percentage"))
+  def getCurrentHeadphones(): DBusResults[(String, Int)] /* DBus signature: si */
+
+final class FooServer extends Foo:
+  def getCurrentHeadphones(): DBusResults[(String, Int)] =
+    DBusResults(("JBL 800TB", 85))
+
+def printHeadphones(bus: Connection, address: ObjectAddress): Unit =
+  val proxy = bus.buildProxy[Foo](address)()
+  try
+    val (deviceName, batteryLevel) = proxy.getDevice().values
+    println(s"$deviceName: $batteryLevel%")
+  finally proxy.close()
+```
+
+### Service availability monitoring
+
+You can also use a client connection to watch for specific bus names aquisition / release events.
+
+```scala
+def watchService(bus: Connection): Registration =
+  val name = WellKnownName.literal("another.service.bus")
+  bus.watchName(name) {
+    case NameEvent.Appeared(owner) =>
+      println(s"Bus name aquired at ${owner.value}")
+    case NameEvent.Vanished =>
+      println("Bus name released")
+  }
+```
+
+### onDisconnected callback
+
+You can also add a callback on the client when the bus is disconnected.
+
+```scala
+def watchConnection(bus: Connection): Registration =
+  bus.onDisconnected {
+    case DisconnectReason.LocalClose =>
+      println("DBus connection closed locally")
+    case DisconnectReason.ConnectionLost =>
+      println("DBus connection lost")
+  }
+```
+
 ## Platform support
+
 ### Linux
+
 This library uses GLib under the hood, this means that even if you're using a non-systemd distro like Void or Alpine, this library will still work.
+
 ### OSX
+
 This library was originally drafted in a M1 machine, so although D-Bus is not an IPC protocol designed for OSX you can still use this library due to GLib's multiplatform compatibility layer when installing the following brew packages:
+
 - `dbus`
 - `glib`
 - `glib-networking`
 - `gobject-instrospection`
 - `pkgconf`
+
 ---
-It's important to note that the performance and memory usage of applications built using this library differ between Linux and OSX. Of course, this library is optimized specifically for Linux. 
+
+It's important to note that the performance and memory usage of applications built using this library differ between Linux and OSX. Of course, this library is optimized specifically for Linux.

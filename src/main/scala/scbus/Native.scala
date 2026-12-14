@@ -54,7 +54,23 @@ private[scbus] object Native:
   def scbus_event_interface(event: Handle): CString = extern
   def scbus_event_member(event: Handle): CString = extern
   def scbus_event_body(event: Handle): Handle = extern
-  def scbus_reply(event: Handle, body: Handle): Unit = extern
+  def scbus_watch(bus: Handle, name: CString): CUnsignedInt = extern
+  def g_bus_unwatch_name(id: CUnsignedInt): Unit = extern
+  def scbus_event_is_watch(event: Handle): CInt = extern
+  def scbus_dup_fd(fd: CInt): CInt = extern
+  def scbus_supports_fds(bus: Handle): CInt = extern
+  def scbus_event_fds(event: Handle): Handle = extern
+  def g_unix_fd_list_new(): Handle = extern
+  def g_unix_fd_list_append(list: Handle, fd: CInt, error: Ptr[Handle]): CInt =
+    extern
+  def g_unix_fd_list_get(list: Handle, index: CInt, error: Ptr[Handle]): CInt =
+    extern
+  def g_unix_fd_list_get_length(list: Handle): CInt = extern
+  def g_object_ref(obj: Handle): Handle = extern
+  def g_object_unref(obj: Handle): Unit = extern
+  def g_variant_new_handle(index: CInt): Handle = extern
+  def g_variant_get_handle(value: Handle): CInt = extern
+  def scbus_reply(event: Handle, body: Handle, fds: Handle): Unit = extern
   def scbus_error(event: Handle, name: CString, message: CString): Unit = extern
   @blocking def scbus_call(
       bus: Handle,
@@ -65,7 +81,14 @@ private[scbus] object Native:
       body: Handle,
       timeout: CInt,
       message: Ptr[CString],
-      name: Ptr[CString]
+      name: Ptr[CString],
+      outgoing: Handle,
+      incoming: Ptr[Handle]
+  ): Handle = extern
+  def scbus_remap_handles(
+      value: Handle,
+      source: Handle,
+      target: Handle
   ): Handle = extern
   def scbus_emit(
       bus: Handle,
@@ -73,6 +96,7 @@ private[scbus] object Native:
       interface: CString,
       member: CString,
       body: Handle,
+      fds: Handle,
       message: Ptr[CString]
   ): CInt = extern
   def scbus_parse(

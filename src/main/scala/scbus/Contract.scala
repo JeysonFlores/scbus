@@ -40,11 +40,12 @@ private[scbus] object Names:
     )
     value
 
+  def validInterface(value: String): Boolean =
+    value != null && value.length <= 255 &&
+      interfacePattern.matcher(value).matches()
+
   def interface(value: String): String =
-    require(
-      value.length <= 255 && interfacePattern.matcher(value).matches(),
-      s"Invalid D-Bus interface: $value"
-    )
+    require(validInterface(value), s"Invalid D-Bus interface: $value")
     value
 
 final class Signal[A] private (
@@ -199,7 +200,12 @@ final class Method[A <: DBusInterface] private[scbus] (
     private[scbus] val output: Arguments[?],
     private[scbus] val argumentNames: List[String],
     private[scbus] val outputName: Option[String],
-    private[scbus] val invoke: (A, UniqueName, Handle) => Task[Handle]
+    private[scbus] val invoke: (
+        A,
+        UniqueName,
+        Handle,
+        MessageFDs
+    ) => Task[Handle]
 )
 
 object Method:
@@ -252,11 +258,21 @@ object Method:
       output,
       argumentNames,
       outputName,
-      (service, sender, body) =>
+      (service, sender, body, lists) =>
         ZIO
-          .attempt(input.decode(body))
+          .attempt(MessageFDs.usingLists(lists)(input.decode(body)))
           .flatMap(run(service, sender, _))
-          .map(output.encode)
+          .flatMap(value =>
+            ZIO.attempt {
+              try MessageFDs.usingLists(lists)(output.encode(value))
+              catch
+                case scala.util.control.NonFatal(error) =>
+                  // Already visited wrappers are safe to close again at dispatch cleanup.
+                  if MessageFDs.possible(output.signature) then
+                    output.closeResult(value)
+                  throw error
+            }
+          )
     )
 
 final class Property[A <: DBusInterface] private[scbus] (
