@@ -70,6 +70,8 @@ The setting applies to all session and system connections opened by that applica
 and daemon fibers started by handlers retain their own ZIO tracking settings.
 If you extend `DBusApp`, use `override protected def allowZIODebug: Boolean = true`.
 
+However, I strongly suggest to keep this flag in `false` in the release version of an application.
+
 ## Features & Examples
 
 ### Interface definition based on Traits
@@ -86,9 +88,46 @@ trait MyServiceIface extends DBusInterface:
   final val DeviceConnected = DBusSignal[(String, String)](args = Array("address", "device_name"))
 ```
 
-### Scala enums
+### `case class` as DBus struct
 
-Use `derives Codec` for enums in method arguments, return values, signals, and structs. DBus properties also support simple enums without an explicit codec.
+You can use case classes to define custom DBus structs using `derives Codec`, you can also nest them as long as the type is either a DBus primitive, or another `Codec` derived case class.
+
+```scala
+final case class Point(x: Int, y: Int) derives Codec /* DBus signature: (ii) */
+final case class Point3D(x: Int, y: Int, z: Int) derives Codec /* DBus signature:  (iii) */
+final case class Raster(point2d: Point, point3d: Point3D) derives Codec /* DBus signature: ((ii)(iii)) */
+
+@DBusInterfaceName("com.mycompany.myservice.drawservice")
+trait DrawService extends DBusInterface:
+  @DBusMethod
+  def draw2DPoint(point: Point): Unit
+
+  @DBusMethod
+  def draw3DPoint(point: Point3D): Unit
+
+  @DBusMethod
+  def rasterize(raster: Raster): Unit
+```
+
+### Scala Enums
+
+Native Scala enums are supported in two ways, as long as they're simple enums. They're parsed / loaded as strings (DBus signature `s`) and their value is the name itself in snake_case.
+
+#### as DBus properties
+
+```scala
+enum ConnectionType: /* The enum doesn't need to derive anything */
+  case HTTP, Bluetooth, USB
+
+@DBusInterfaceName("com.mycompany.myservice.example")
+trait Foo extends DBusInterface:
+  @DBusProperty(access = ReadOnly, emitsChanged = ChangePolicy.Silent)
+  def connectionType: ConnectionType
+```
+
+#### with Custom structs
+
+In order to use an Enum in a custom DBus struct, the Enum needs to use `derives Codec`:
 
 ```scala
 enum Transport derives Codec:
@@ -104,36 +143,7 @@ trait TransportService extends DBusInterface:
   final val changed = DBusSignal[Tuple1[Transport]](args = Array("mode"))
 ```
 
-The wire type is a DBus string (`s`). Values must match the generated snake_case names exactly (`http_server`, `bluetooth`, or `usb`). Derivation rejects parameterized enums, cases with payloads, and duplicate wire names at compile time.
-
-An unknown value in a method argument returns `org.freedesktop.DBus.Error.InvalidArgs` before the handler runs. A malformed signal is logged and skipped. Decoding an unknown value in a reply or with `Variant.as` raises a `DBusException` with `DBusError.Decoding`.
-
-### Scala enums as DBus properties
-
-```scala
-enum ConnectionType:
-  case HTTP, Bluetooth, USB
-
-@DBusInterfaceName("com.mycompany.myservice.example")
-trait Foo extends DBusInterface:
-  @DBusProperty(access = ReadOnly, emitsChanged = ChangePolicy.Silent)
-  def connectionType: ConnectionType
-```
-
-### Case classes as DBus structs
-
-```scala
-final case class Point(x: Int, y: Int) derives Codec /* DBus signature: (ii) */
-final case class Point3D(x: Int, y: Int, z: Int) derives Codec /* DBus signature:  (iii) */
-
-@DBusInterfaceName("com.mycompany.myservice.drawservice")
-trait DrawService extends DBusInterface:
-  @DBusMethod
-  def draw2DPoint(point: Point): Unit
-
-  @DBusMethod
-  def draw3DPoint(point: Point3D): Unit
-```
+Derivation rejects parameterized enums, cases with payloads, and duplicated names at compile time.
 
 ### DBus array and dicts mapped to Scala Map & Vector types
 
@@ -148,6 +158,72 @@ trait TodoService extends DBusInterface:
   @DBusMethod
   def getCompletedTasksPerUser(user: String): Vector[Task] /* DBus signature: a(ssu) */
 ```
+
+### Client & Server
+
+Once an interface is defined as a Trait, its declaration can be used to define a client or server.
+
+```scala
+@DBusInterfaceName("com.example.Foo")
+trait Foo extends DBusInterface:
+  @DBusProperty(access = PropertyAccess.ReadWrite, emitsChanged = ChangePolicy.Value)
+  def counter: Int
+
+  @DBusMethod
+  def sendMsg(msg: String): Unit
+
+  final val msgReceived = DBusSignal[Tuple1[String]](args = Array("msg"))
+```
+
+#### Server
+
+For the server you need to create a class that implements the trait and override the methods, as well as define the getter/setter behaviour of your properties.
+
+```scala
+final class FooService extends Foo:
+  private var _counter = 0
+
+  def counter: Int = synchronized { _counter }
+
+  def sendMsg(msg: String): Unit =
+    println(msg)
+    this.msgReceived.emit(msg) /* emit signal to clients */
+```
+
+Finally, you just need to create a class for your application that extends `DBusApp`, and in the `start` method override, open the session and register the interface with the server behaviour.
+
+```scala
+object MyFooApplication extends DBusApp:
+  def start(app: DBusApplication): Unit =
+    val bus = app.openSession()
+    bus.`export`[Foo](ObjectPath.literal("/com/example/foo"), new FooService)
+    bus.claimName(WellKnownName.literal("com.example.Foo"))
+    println("Foo server ready")
+```
+
+#### Client
+
+```scala
+object MyFooClientApplication extends ZIOAppDefault:
+  def run = ZIO.scoped {
+    DBusApplication.scoped.flatMap { app =>
+      ZIO.attemptBlocking {
+        val bus = app.openSession()
+        val address = ObjectAddress(Foo.name, Foo.path)
+        val proxy = bus.buildProxy[Foo](address) { on =>
+          on.msgReceived { msg =>
+            println(msg)
+          }
+        }
+        try
+          proxy.sendMsg("hello world!")
+          println(proxy.counter)
+        finally proxy.close()
+      }
+    }
+  }
+```
+
 ### Multiple DBus method return values
 
 This library treats multiple return types and tuples differently. Tuples are encoded / decoded as custom structs. For example a tuple of `[String, Boolean]` is represented with the DBus signature `(sb)`.  If you need to represent an actual tuple in an interface that returns multiple values you need to use the `DBusResults` type.
@@ -203,11 +279,11 @@ def watchConnection(bus: Connection): Registration =
 
 ### Linux
 
-If your OS has a D-Bus implementation compatible with GLib's library, this library should work as well since uses GLib under the hood.
+This library uses GLib under the hood, this means that even if you're using a non-systemd distro like Void or Alpine, this library will still work.
 
 ### OSX
 
-This library was originally drafted in a M1 machine, so although D-Bus is not an IPC protocol designed for OSX you can still use this library when installing the following brew packages:
+This library was originally drafted in a M1 machine, so although D-Bus is not an IPC protocol designed for OSX you can still use this library due to GLib's multiplatform compatibility layer when installing the following brew packages:
 
 - `dbus`
 - `glib`
