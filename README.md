@@ -87,12 +87,9 @@ trait MyServiceIface extends DBusInterface:
 
   final val DeviceConnected = DBusSignal[(String, String)](args = Array("address", "device_name"))
 ```
-
 ### `case class` as DBus struct
-
 You can use case classes to define custom DBus structs using `derives Codec`, you can also nest them as long as the type is either a DBus primitive, or another `Codec` derived case class.
-
-```scala
+``` scala
 final case class Point(x: Int, y: Int) derives Codec /* DBus signature: (ii) */
 final case class Point3D(x: Int, y: Int, z: Int) derives Codec /* DBus signature:  (iii) */
 final case class Raster(point2d: Point, point3d: Point3D) derives Codec /* DBus signature: ((ii)(iii)) */
@@ -107,15 +104,11 @@ trait DrawService extends DBusInterface:
 
   @DBusMethod
   def rasterize(raster: Raster): Unit
-```
-
+``` 
 ### Scala Enums
-
 Native Scala enums are supported in two ways, as long as they're simple enums. They're parsed / loaded as strings (DBus signature `s`) and their value is the name itself in snake_case.
-
 #### as DBus properties
-
-```scala
+``` scala
 enum ConnectionType: /* The enum doesn't need to derive anything */
   case HTTP, Bluetooth, USB
 
@@ -145,6 +138,9 @@ trait TransportService extends DBusInterface:
 
 Derivation rejects parameterized enums, cases with payloads, and duplicated names at compile time.
 
+  final val changed = DBusSignal[Tuple1[Transport]](args = Array("mode"))
+```
+Derivation rejects parameterized enums, cases with payloads, and duplicated names at compile time.
 ### DBus array and dicts mapped to Scala Map & Vector types
 
 ```scala
