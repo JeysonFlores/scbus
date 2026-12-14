@@ -31,7 +31,7 @@ import scala.sys.process._
 scalaVersion := "3.3.6" /* or your latest Scala version supported by Scala Native */
 enablePlugins(ScalaNativePlugin)
 
-val scbusVersion = "1.0.0" /* Check the repo for the latest release */
+val scbusVersion = "1.0.1" /* Check the repo for the latest release */
 val release = s"https://github.com/JeysonFlores/scbus/releases/download/v$scbusVersion"
 
 libraryDependencies ++= Seq(
