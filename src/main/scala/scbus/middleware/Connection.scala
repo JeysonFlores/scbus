@@ -4,79 +4,7 @@ import scala.collection.mutable
 import scala.scalanative.unsafe.{CString, CUnsignedInt, Zone, stackalloc}
 import scala.scalanative.unsigned.UnsignedRichInt
 import scala.util.control.NonFatal
-import zio.{
-  Runtime,
-  RuntimeFlag,
-  RuntimeFlags,
-  Scope,
-  Unsafe,
-  ZEnvironment,
-  ZIO,
-  ZIOAppDefault
-}
-
-trait Registration extends AutoCloseable
-
-enum NameEvent:
-  case Appeared(owner: UniqueName)
-  case Vanished
-
-enum DisconnectReason:
-  case LocalClose
-  case ConnectionLost
-
-/** Opens connections that close with the application's ZIO scope. */
-final class DBusApplication private[scbus] (
-    runtime: Runtime[Any],
-    scope: Scope,
-    allowZIODebug: Boolean
-):
-  def openSession(): Connection = this.open(system = false)
-  def openSystem(): Connection = this.open(system = true)
-
-  private def open(system: Boolean): Connection =
-    Unsafe.unsafe { implicit unsafe =>
-      this.runtime.unsafe
-        .run(
-          ZIO
-            .acquireRelease(
-              ZIO
-                .attempt(
-                  Connection
-                    .open(system, this.runtime, this.scope, this.allowZIODebug)
-                )
-            )(connection => ZIO.attemptBlocking(connection.close()).ignore)
-            .provideEnvironment(ZEnvironment(this.scope))
-        )
-        .getOrThrowFiberFailure()
-    }
-
-object DBusApplication:
-  /** Open an application with low-overhead handler dispatch. */
-  def scoped: ZIO[Scope, Nothing, DBusApplication] =
-    this.scoped(allowZIODebug = false)
-
-  /** Allow incoming method and property handlers on this application's
-    * connections to appear in ZIO fiber dumps when root tracking is enabled.
-    * Enabling this can increase heap usage under sustained traffic.
-    */
-  def scoped(allowZIODebug: Boolean): ZIO[Scope, Nothing, DBusApplication] =
-    for
-      runtime <- ZIO.runtime[Any]
-      scope <- ZIO.scope
-    yield new DBusApplication(runtime, scope, allowZIODebug)
-
-trait DBusApp extends ZIOAppDefault:
-  /** Override to allow ZIO fiber dumps to include D-Bus handlers. */
-  protected def allowZIODebug: Boolean = false
-
-  def start(app: DBusApplication): Unit
-
-  final def run = ZIO.scoped {
-    DBusApplication
-      .scoped(this.allowZIODebug)
-      .flatMap(app => ZIO.attemptBlocking(this.start(app)) *> ZIO.never)
-  }
+import zio.{Runtime, RuntimeFlag, RuntimeFlags, Scope, Unsafe, ZIO}
 
 private[scbus] object Connection:
   val propertiesChanged = Signal.of(
@@ -96,14 +24,7 @@ private[scbus] object Connection:
       scope: Scope,
       allowZIODebug: Boolean = false
   ): Connection =
-    val handle = Zone {
-      val problem = stackalloc[CString]()
-      !problem = null
-      val result = Native.scbus_open(if system then 1 else 0, problem)
-      if result == null then
-        throw DBusException(DBusError.Transport(NativeValue.take(!problem)))
-      result
-    }
+    val handle = middleware.Backend.open(system)
     val connection = new Connection(handle, runtime, scope, allowZIODebug)
     connection.startPolling()
     connection
@@ -148,12 +69,12 @@ final class Connection private (
     var id: CUnsignedInt = 0.toUInt
 
     def offer(event: Handle): Unit =
-      val incoming = Native.scbus_event_fds(event)
+      val incoming = Transport.scbus_event_fds(event)
       val lists = if incoming == null then null else new MessageFDs(incoming)
       var queued = false
       try
         val value = MessageFDs.usingLists(lists)(
-          this.signal.arguments.decode(Native.scbus_event_body(event))
+          this.signal.arguments.decode(Transport.scbus_event_body(event))
         )
         // Queue only decoded resources, not the entire sender's FD list.
         if lists != null then lists.releaseIncoming()
@@ -202,15 +123,15 @@ final class Connection private (
       Connection.this.gate.synchronized {
         if this.watch then
           if Connection.this.watches.remove(this.id).isDefined then
-            Native.g_bus_unwatch_name(this.id)
+            Transport.scbus_unwatch(Connection.this.handle, this.id)
         else if Connection.this.subscriptions
             .remove(this.id)
             .isDefined && Connection.this.open
-        then Native.scbus_unsubscribe(Connection.this.handle, this.id)
+        then Transport.scbus_unsubscribe(Connection.this.handle, this.id)
       }
 
   private def requireOpen(): Unit =
-    if !this.open || Native.scbus_closed(this.handle) != 0 then
+    if !this.open || Transport.scbus_closed(this.handle) != 0 then
       throw DBusException(DBusError.Disconnected("The connection is closed"))
 
   private val hideDispatchRoots =
@@ -245,10 +166,10 @@ final class Connection private (
   private def withHandle[A](use: Handle => A): A =
     this.gate.synchronized {
       this.requireOpen()
-      Native.scbus_ref(this.handle)
+      Transport.scbus_ref(this.handle)
     }
     try use(this.handle)
-    finally Native.scbus_unref(this.handle)
+    finally Transport.scbus_unref(this.handle)
 
   private def startPolling(): Unit =
     // One cancelable child for the lifetime of the poller. Forking on each
@@ -258,7 +179,7 @@ final class Connection private (
     def pollLoop(): Unit =
       val retained = this.gate.synchronized {
         if this.open && !cancelled then
-          Native.scbus_ref(this.handle)
+          Transport.scbus_ref(this.handle)
           true
         else false
       }
@@ -269,7 +190,7 @@ final class Connection private (
             catch
               case NonFatal(error) =>
                 System.err.println(s"scbus: dispatch failed: $error")
-        finally Native.scbus_unref(this.handle)
+        finally Transport.scbus_unref(this.handle)
 
     this.fork(
       ZIO
@@ -277,17 +198,17 @@ final class Connection private (
           this.gate.synchronized {
             // A wakeup alone would let the next iteration block again.
             cancelled = true
-            if this.open then Native.scbus_wake(this.handle)
+            if this.open then Transport.scbus_wake(this.handle)
           }
         })
         .orDie
     )
 
   private def pollOnce(): Unit =
-    val event = Native.scbus_poll(this.handle)
+    val event = Transport.scbus_poll(this.handle)
     if event != null then
-      val subscription = Native.scbus_event_subscription(event)
-      val isWatch = Native.scbus_event_is_watch(event) != 0
+      val subscription = Transport.scbus_event_subscription(event)
+      val isWatch = Transport.scbus_event_is_watch(event) != 0
       if isWatch || subscription != 0.toUInt then
         try
           val listener = this.gate.synchronized {
@@ -295,28 +216,28 @@ final class Connection private (
             else this.subscriptions.get(subscription)
           }
           listener.foreach(_.offer(event))
-        finally Native.scbus_event_free(event)
+        finally Transport.scbus_event_free(event)
       else
         this.forkDispatch(
           ZIO.scoped(
             ZIO
               .acquireRelease(ZIO.succeed(event))(value =>
-                ZIO.succeed(Native.scbus_event_free(value))
+                ZIO.succeed(Transport.scbus_event_free(value))
               )
               .flatMap(this.dispatch)
           )
         )
-    else if Native.scbus_closed(this.handle) != 0 then
+    else if Transport.scbus_closed(this.handle) != 0 then
       this.shutdown(DisconnectReason.ConnectionLost)
 
   private def dispatch(event: Handle): ZIO[Any, Nothing, Unit] =
     var lists: MessageFDs = null
     ZIO
       .attempt {
-        val path = text(Native.scbus_event_path(event))
-        val interface = text(Native.scbus_event_interface(event))
-        val member = text(Native.scbus_event_member(event))
-        val body = Native.scbus_event_body(event)
+        val path = text(Transport.scbus_event_path(event))
+        val interface = text(Transport.scbus_event_interface(event))
+        val member = text(Transport.scbus_event_member(event))
+        val body = Transport.scbus_event_body(event)
         val isPropertyCall = interface == "org.freedesktop.DBus.Properties"
         val targetInterface =
           if isPropertyCall then child(body, 0)(summon[Codec[String]].read)
@@ -332,7 +253,7 @@ final class Connection private (
             )
           )
         if isPropertyCall then
-          lists = new MessageFDs(Native.scbus_event_fds(event))
+          lists = new MessageFDs(Transport.scbus_event_fds(event))
           ZIO.attemptBlocking(this.propertyCall(entry, member, body, lists))
         else
           val method = entry.definition.methods
@@ -347,10 +268,10 @@ final class Connection private (
               method.output.signature
             )
           then
-            lists = new MessageFDs(Native.scbus_event_fds(event), server = true)
+            lists = new MessageFDs(Transport.scbus_event_fds(event), server = true)
           method.invoke(
             entry.service,
-            UniqueName.literal(text(Native.scbus_event_sender(event))),
+            UniqueName.literal(text(Transport.scbus_event_sender(event))),
             body,
             lists
           )
@@ -369,7 +290,7 @@ final class Connection private (
                     DBusError.Transport("UnixFD passing was not negotiated")
                   )
                 )
-              else Native.scbus_reply(event, value, outgoing)
+              else Transport.scbus_reply(event, value, outgoing)
             }
           }
       )
@@ -391,7 +312,7 @@ final class Connection private (
           Option(other.getMessage).getOrElse(other.toString)
         )
     Zone {
-      Native.scbus_error(
+      Transport.scbus_error(
         event,
         cstring(
           if Names.validInterface(name) then name
@@ -421,9 +342,7 @@ final class Connection private (
         val value = field.get.get.apply(entry.service)
         release(MessageFDs.usingLists(lists)(field.codec.encode(value))) {
           encoded =>
-            tuple(1)(_ =>
-              Native.g_variant_ref_sink(Native.g_variant_new_variant(encoded))
-            )
+            tuple(1)(_ => NativeValue.box(encoded))
         }
       case "Set" =>
         val field = property
@@ -436,23 +355,18 @@ final class Connection private (
         }
         Arguments.empty.encode(())
       case "GetAll" =>
-        val builder = Native.scbus_dict_new()
-        try
-          entry.definition.properties.foreach { field =>
-            field.get.foreach { getter =>
-              val value = getter(entry.service)
-              release(MessageFDs.usingLists(lists)(field.codec.encode(value))) {
-                encoded =>
-                  Zone {
-                    Native.scbus_dict_add(builder, cstring(field.name), encoded)
-                  }
+        tuple(1) { _ =>
+          NativeValue.dictionary { builder =>
+            entry.definition.properties.foreach { field =>
+              field.get.foreach { getter =>
+                val value = getter(entry.service)
+                release(MessageFDs.usingLists(lists)(field.codec.encode(value))) {
+                  encoded => NativeValue.addEntry(builder, field.name, encoded)
+                }
               }
             }
           }
-          tuple(1)(_ =>
-            Native.g_variant_ref_sink(Native.g_variant_builder_end(builder))
-          )
-        finally Native.g_variant_builder_unref(builder)
+        }
       case _ =>
         throw DBusException(
           DBusError.Remote("org.freedesktop.DBus.Error.UnknownMethod", member)
@@ -475,8 +389,10 @@ final class Connection private (
         watch = true
       )
       listener.id = Zone {
-        Native.scbus_watch(this.handle, cstring(name.value))
+        Transport.scbus_watch(this.handle, cstring(name.value))
       }
+      if listener.id == 0.toUInt then
+        throw DBusException(DBusError.Transport(s"Cannot watch ${name.value}"))
       this.watches(listener.id) = listener
       listener
     }
@@ -521,7 +437,7 @@ final class Connection private (
       def close(): Unit = Connection.this.gate.synchronized {
         if !closed && Connection.this.names.remove(name.value) then
           closed = true
-          if Connection.this.open && Native.scbus_closed(
+          if Connection.this.open && Transport.scbus_closed(
               Connection.this.handle
             ) == 0
           then
@@ -641,7 +557,7 @@ final class Connection private (
           val id = Zone {
             val problem = stackalloc[CString]()
             !problem = null
-            val registration = Native.scbus_register(
+            val registration = Transport.scbus_register(
               this.handle,
               cstring(path.value),
               cstring(definition.xml(service)),
@@ -659,7 +575,7 @@ final class Connection private (
         case NonFatal(error) =>
           registered.foreach { (key, id) =>
             this.exports.remove(key)
-            Native.scbus_unregister(this.handle, id)
+            Transport.scbus_unregister(this.handle, id)
           }
           attached.foreach(_.detach(token))
           throw error
@@ -670,7 +586,7 @@ final class Connection private (
           if Connection.this.exports.get(key).exists(_.id == id) then
             Connection.this.exports.remove(key)
             if Connection.this.open then
-              Native.scbus_unregister(Connection.this.handle, id)
+              Transport.scbus_unregister(Connection.this.handle, id)
         }
         attached.foreach(_.detach(token))
         attached.clear()
@@ -691,7 +607,7 @@ final class Connection private (
     Names.interface(interface)
     val listener = new Listener(signal, callback)
     listener.id = Zone {
-      Native.scbus_subscribe(
+      Transport.scbus_subscribe(
         this.handle,
         cstring(address.destination.value),
         cstring(address.path.value),
@@ -699,6 +615,8 @@ final class Connection private (
         cstring(signal.name)
       )
     }
+    if listener.id == 0.toUInt then
+      throw DBusException(DBusError.Transport(s"Cannot subscribe to ${signal.name}"))
     this.subscriptions(listener.id) = listener
     listener
   }
@@ -717,12 +635,12 @@ final class Connection private (
             Zone {
               val problem = stackalloc[CString]()
               !problem = null
-              if lists.outgoing != null && Native.scbus_supports_fds(bus) == 0
+              if lists.outgoing != null && Transport.scbus_supports_fds(bus) == 0
               then
                 throw DBusException(
                   DBusError.Transport("UnixFD passing was not negotiated")
                 )
-              val sent = Native.scbus_emit(
+              val sent = Transport.scbus_emit(
                 bus,
                 cstring(path.value),
                 cstring(interface),
@@ -811,7 +729,7 @@ final class Connection private (
   /** True when this connection negotiated Unix FD transport.
     */
   def supportsUnixFileDescriptors: Boolean = this.gate.synchronized {
-    this.open && Native.scbus_supports_fds(this.handle) != 0
+    this.open && Transport.scbus_supports_fds(this.handle) != 0
   }
 
   def call[In, Out](
@@ -858,14 +776,14 @@ final class Connection private (
         !remote = null
         val incoming = if lists == null then null else stackalloc[Handle]()
         if incoming != null then !incoming = null
-        if lists != null && lists.outgoing != null && Native.scbus_supports_fds(
+        if lists != null && lists.outgoing != null && Transport.scbus_supports_fds(
             bus
           ) == 0
         then
           throw DBusException(
             DBusError.Transport("UnixFD passing was not negotiated")
           )
-        val result = Native.scbus_call(
+        val result = Transport.scbus_call(
           bus,
           cstring(address.destination.value),
           cstring(address.path.value),
@@ -883,7 +801,7 @@ final class Connection private (
           val message = take(!problem)
           val name = take(!remote)
           val error =
-            if Native.scbus_closed(bus) != 0 then
+            if Transport.scbus_closed(bus) != 0 then
               DBusError.Disconnected(message)
             else if name == "org.freedesktop.DBus.Error.NoReply" || name == "org.freedesktop.DBus.Error.Timeout"
               || message == "Timeout was reached"
@@ -1017,21 +935,21 @@ final class Connection private (
       this.open = false
       this.watches.foreach { (id, listener) =>
         listener.deactivate()
-        Native.g_bus_unwatch_name(id)
+        Transport.scbus_unwatch(this.handle, id)
       }
       this.watches.clear()
       this.subscriptions.foreach { (id, listener) =>
         listener.deactivate()
-        Native.scbus_unsubscribe(this.handle, id)
+        Transport.scbus_unsubscribe(this.handle, id)
       }
       this.subscriptions.clear()
       this.exports.values.foreach { entry =>
         entry.service.detach(entry.token)
-        Native.scbus_unregister(this.handle, entry.id)
+        Transport.scbus_unregister(this.handle, entry.id)
       }
       this.exports.clear()
       this.names.clear()
-      Native.scbus_close(this.handle)
+      Transport.scbus_close(this.handle)
       val callbacks = this.disconnectHandlers.values.toVector
       this.disconnectHandlers.clear()
       callbacks
@@ -1042,10 +960,3 @@ final class Connection private (
         case NonFatal(error) =>
           System.err.println(s"scbus: disconnect handler failed: $error")
     }
-
-final case class ExportBinding[A <: DBusInterface](
-    service: A,
-    definition: InterfaceDef[A]
-):
-  private[scbus] def erased: (DBusInterface, InterfaceDef[DBusInterface]) =
-    (this.service, this.definition.asInstanceOf[InterfaceDef[DBusInterface]])

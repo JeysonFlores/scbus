@@ -16,7 +16,7 @@ final class UnixFD private (private var descriptor: Int) extends AutoCloseable:
   }
 
   def duplicate(): UnixFD = this.synchronized {
-    val copy = Native.scbus_dup_fd(this.value)
+    val copy = Transport.scbus_dup_fd(this.value)
     if copy < 0 then throw new java.io.IOException("Cannot duplicate UnixFD")
     UnixFD.adopt(copy)
   }
