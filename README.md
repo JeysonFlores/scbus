@@ -288,21 +288,16 @@ def watchConnection(bus: Connection): Registration =
 ## Platform support
 
 ### Linux
-
-The development branch also offers an experimental [sd-bus transport](SD-BUS_BACKEND_SUPPORT.md#backend-selection). Install `libsystemd-dev` and `pkg-config` and build this checkout with `sbt -Dscbus.backend=sdbus nativeLink`. GDBus remains the default and requires no libsystemd development files.
-
-The default backend uses GLib under the hood, this means that even if you're using a non-systemd distro like Void or Alpine, this library will still work.
-
+#### systemd-based Distros (Ubuntu, Debian, Fedora, Arch, etc)
+Through the `libsystemd` backend.
+#### non-systemd-based Distros (Void, Alpine, Gentoo, etc)
+Through the `GLib` backend.
 ### OSX
-
-This library was originally drafted in a M1 machine, so although D-Bus is not an IPC protocol designed for OSX you can still use this library due to GLib's multiplatform compatibility layer when installing the following brew packages:
-
+Through the `GLib` backend. However the following `brew` packages would be needed:
 - `dbus`
 - `glib`
 - `glib-networking`
 - `gobject-instrospection`
 - `pkgconf`
-
----
-
-It's important to note that the performance and memory usage of applications built using this library differ between Linux and OSX. Of course, this library is optimized specifically for Linux.
+### Windows
+In theory, the `GLib` backend would work, however I haven't tested it myself.
