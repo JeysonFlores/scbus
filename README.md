@@ -26,13 +26,12 @@ I strongly suggest to use this backend as the default one if you're building an 
 
 #### GLib backend
 This backend works for non-systemd distros as well as for OSX and Windows. Although the performance is slightly worse than the one in the libsystemd backend (consumes ~20% more of memory and ~30% more CPU), the overall throughput is almost identical. If the concern of your application is platform support, this tradeoff would be negligible. 
+
 ### Installation
+#### Requirements
 
-The [development builds](SD-BUS_BACKEND_SUPPORT.md#local-maven-packages) provide two mutually exclusive Maven modules. Choose `scbus` for GDBus or `scbus-sdbus` for Linux sd-bus. Both expose `import scbus.*` and `derives Codec`. The [standalone consumer](tests/consumer/build.sbt) shows how to select the dependency with an sbt flag.
-
-#### Requirements for the 1.0.1 release
-
-- `libglib2.0-dev`
+- `libglib2.0-dev` **(ONLY FOR GLIB BACKEND)**
+- `libsystemd-dev` **(ONLY FOR SD-BUS BACKEND)**
 - `pkg-config`
 
 Since this is a Scala Native-only library, you should have the plugin added in `project/plugins.sbt`:
@@ -148,11 +147,6 @@ final case class Request(mode: Transport) derives Codec
 trait TransportService extends DBusInterface:
   @DBusMethod
   def connect(mode: Transport): Transport
-
-  final val changed = DBusSignal[Tuple1[Transport]](args = Array("mode"))
-```
-
-Derivation rejects parameterized enums, cases with payloads, and duplicated names at compile time.
 
   final val changed = DBusSignal[Tuple1[Transport]](args = Array("mode"))
 ```
