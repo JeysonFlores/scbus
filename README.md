@@ -48,19 +48,23 @@ import scala.sys.process._
 scalaVersion := "3.3.6" /* or your latest Scala version supported by Scala Native */
 enablePlugins(ScalaNativePlugin)
 
-val scbusVersion = "1.0.1" /* Check the repo for the latest release */
+val scbusVersion = "1.1.0" /* Check the repo for the latest release */
 val release = s"https://github.com/JeysonFlores/scbus/releases/download/v$scbusVersion"
+val useGLibBackend = false /* change this true if needed for multiplatform support */
+
+val depName = if useGLibBackend then "gio-2.0" else "libsystemd"
+val jarName = if useGLibBackend then "scbus_native" else "scbus-sdbus_native"
 
 libraryDependencies ++= Seq(
   ("io.github.jeysonflores" %%% "scbus" % scbusVersion)
-    .from(s"$release/scbus_native0.5_3-$scbusVersion.jar"),
+    .from(s"$release/${jarName}0.5_3-$scbusVersion.jar"),
   "dev.zio" %%% "zio" % "2.1.21",
   "io.github.cquiroz" %%% "scala-java-time" % "2.6.0"
 )
 
 nativeConfig ~= { config =>
-  val compileFlags = Process(Seq("pkg-config", "--cflags", "gio-2.0")).!!.trim
-  val linkFlags = Process(Seq("pkg-config", "--libs", "gio-2.0")).!!.trim
+  val compileFlags = Process(Seq("pkg-config", "--cflags", depName)).!!.trim
+  val linkFlags = Process(Seq("pkg-config", "--libs", depName)).!!.trim
   config
     .withCompileOptions(config.compileOptions ++ compileFlags.split("\\s+"))
     .withLinkingOptions(config.linkingOptions ++ linkFlags.split("\\s+"))
