@@ -2,8 +2,8 @@
 set -euo pipefail
 
 if [[ ${1:-} != --inside-bus ]]; then
-  if [[ $# != 1 ]]; then
-    echo "Usage: $0 /path/to/scbus" >&2
+  if (( $# < 1 || $# > 2 )); then
+    echo "Usage: $0 /path/to/server-binary [client-binary]" >&2
     exit 2
   fi
   config=$(mktemp)
@@ -19,11 +19,12 @@ if [[ ${1:-} != --inside-bus ]]; then
   </policy>
 </busconfig>
 CONFIG
-  dbus-run-session --config-file="$config" -- bash "$0" --inside-bus "$1"
+  dbus-run-session --config-file="$config" -- bash "$0" --inside-bus "$@"
   exit
 fi
 
 binary=$2
+client_binary=${3:-$binary}
 destination=org.example.Demo
 path=/org/example/demo
 directory=$(mktemp -d)
@@ -61,7 +62,7 @@ start_server() {
 }
 
 check_scala_client() {
-  "$binary" client "$@" >"$directory/client.log" 2>&1 || {
+  "$client_binary" client "$@" >"$directory/client.log" 2>&1 || {
     cat "$directory/client.log" >&2
     return 1
   }
@@ -123,7 +124,7 @@ if rg -q 'counter_milestone\(' "$directory/introspection"; then
   echo "The Scala field name leaked into D-Bus introspection" >&2
   exit 1
 fi
-"$binary" client --multiple-of-ten --counter >"$directory/client.log" 2>&1 || {
+"$client_binary" client --multiple-of-ten --counter >"$directory/client.log" 2>&1 || {
   cat "$directory/client.log" >&2
   exit 1
 }

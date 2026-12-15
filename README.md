@@ -14,11 +14,24 @@
   </a>
 </p>
 
+### Overview
+With this library you can build D-Bus services and clients using Scala Native. The overall purpose of this project (and the reason I decided to create it) is to use Scala's interesting type system to declare DBus interfaces, providing a really cool framework-like abstraction.
+
+You can choose between two backends: `glib` & `libsystemd` (`sd-bus`). GLib was the original implementation, the systemd backend was added later since I was looking for ways to improve the performance of this library.
+
+#### libsytemd
+This backend has an overall better performance in both memory and CPU usage. The `Codec` layer can have slightly higher overhead than GLib's, specially for high-complex data structures (nested structs with Enums, Maps, Tuples, Arrays). Also note that this backend will only work on those Linux distros that ship with Systemd (unlike Void, Alpine or Gentoo).
+
+I strongly suggest to use this backend as the default one if you're building an application for a specific platform that uses systemd and your application does not transport highly complex and nested data between servers and clients (if you're building D-Bus services you probably know that's not a good practice)
+
+#### GLib backend
+This backend works for non-systemd distros as well as for OSX and Windows. Although the performance is slightly worse than the one in the libsystemd backend (consumes ~20% more of memory and ~30% more CPU), the overall throughput is almost identical. If the concern of your application is platform support, this tradeoff would be negligible. 
+
 ### Installation
+#### Requirements
 
-#### Requeriments
-
-- `libglib2.0-dev`
+- `libglib2.0-dev` **(ONLY FOR GLIB BACKEND)**
+- `libsystemd-dev` **(ONLY FOR SD-BUS BACKEND)**
 - `pkg-config`
 
 Since this is a Scala Native-only library, you should have the plugin added in `project/plugins.sbt`:
@@ -35,19 +48,23 @@ import scala.sys.process._
 scalaVersion := "3.3.6" /* or your latest Scala version supported by Scala Native */
 enablePlugins(ScalaNativePlugin)
 
-val scbusVersion = "1.0.1" /* Check the repo for the latest release */
+val scbusVersion = "1.1.0" /* Check the repo for the latest release */
 val release = s"https://github.com/JeysonFlores/scbus/releases/download/v$scbusVersion"
+val useGLibBackend = false /* change this true if needed for multiplatform support */
+
+val depName = if useGLibBackend then "gio-2.0" else "libsystemd"
+val jarName = if useGLibBackend then "scbus_native" else "scbus-sdbus_native"
 
 libraryDependencies ++= Seq(
   ("io.github.jeysonflores" %%% "scbus" % scbusVersion)
-    .from(s"$release/scbus_native0.5_3-$scbusVersion.jar"),
+    .from(s"$release/${jarName}0.5_3-$scbusVersion.jar"),
   "dev.zio" %%% "zio" % "2.1.21",
   "io.github.cquiroz" %%% "scala-java-time" % "2.6.0"
 )
 
 nativeConfig ~= { config =>
-  val compileFlags = Process(Seq("pkg-config", "--cflags", "gio-2.0")).!!.trim
-  val linkFlags = Process(Seq("pkg-config", "--libs", "gio-2.0")).!!.trim
+  val compileFlags = Process(Seq("pkg-config", "--cflags", depName)).!!.trim
+  val linkFlags = Process(Seq("pkg-config", "--libs", depName)).!!.trim
   config
     .withCompileOptions(config.compileOptions ++ compileFlags.split("\\s+"))
     .withLinkingOptions(config.linkingOptions ++ linkFlags.split("\\s+"))
@@ -55,6 +72,8 @@ nativeConfig ~= { config =>
 ```
 
 ## Memory concerns & performance
+Scala Native is a work-in-progress project. It still has its challenges to overcome regarding performance and memory usage. That's why I tried to implement as many optimizations as I could, and hopefully will continue doing in future versions of the library.
+However, if you're trying to build a hyper-performant D-Bus application that can run on embedded systems and low-budget/old PCs, my suggestion is to use something else. 
 
 ### ZIO handler diagnostics
 
@@ -70,7 +89,7 @@ The setting applies to all session and system connections opened by that applica
 and daemon fibers started by handlers retain their own ZIO tracking settings.
 If you extend `DBusApp`, use `override protected def allowZIODebug: Boolean = true`.
 
-I strongly suggest to keep this flag in `false` in the release version of an application.
+However, I strongly suggest to keep this flag in `false` in the release version of an application.
 
 ## Features & Examples
 
@@ -135,7 +154,6 @@ trait TransportService extends DBusInterface:
 
   final val changed = DBusSignal[Tuple1[Transport]](args = Array("mode"))
 ```
-
 Derivation rejects parameterized enums, cases with payloads, and duplicated names at compile time.
 ### DBus array and dicts mapped to Scala Map & Vector types
 
@@ -270,19 +288,16 @@ def watchConnection(bus: Connection): Registration =
 ## Platform support
 
 ### Linux
-
-This library uses GLib under the hood, this means that even if you're using a non-systemd distro like Void or Alpine, this library will still work.
-
+#### systemd-based Distros (Ubuntu, Debian, Fedora, Arch, etc)
+Through the `libsystemd` backend.
+#### non-systemd-based Distros (Void, Alpine, Gentoo, etc)
+Through the `GLib` backend.
 ### OSX
-
-This library was originally drafted in a M1 machine, so although D-Bus is not an IPC protocol designed for OSX you can still use this library due to GLib's multiplatform compatibility layer when installing the following brew packages:
-
+Through the `GLib` backend. However the following `brew` packages would be needed:
 - `dbus`
 - `glib`
 - `glib-networking`
 - `gobject-instrospection`
 - `pkgconf`
-
----
-
-It's important to note that the performance and memory usage of applications built using this library differ between Linux and OSX. Of course, this library is optimized specifically for Linux.
+### Windows
+In theory, the `GLib` backend would work, however I haven't tested it myself.

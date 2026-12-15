@@ -13,7 +13,6 @@ import scala.scalanative.unsafe.{
   CUnsignedShort,
   Ptr,
   Zone,
-  blocking,
   extern,
   fromCString,
   stackalloc,
@@ -21,45 +20,8 @@ import scala.scalanative.unsafe.{
 }
 import scala.scalanative.unsigned.UnsignedRichInt
 
-private[scbus] type Handle = Ptr[Byte]
-
 @extern
 private[scbus] object Native:
-  def scbus_open(system: CInt, message: Ptr[CString]): Handle = extern
-  def scbus_ref(bus: Handle): Unit = extern
-  def scbus_unref(bus: Handle): Unit = extern
-  def scbus_closed(bus: Handle): CInt = extern
-  def scbus_close(bus: Handle): Unit = extern
-  def scbus_register(
-      bus: Handle,
-      path: CString,
-      xml: CString,
-      message: Ptr[CString]
-  ): CUnsignedInt = extern
-  def scbus_unregister(bus: Handle, id: CUnsignedInt): Unit = extern
-  def scbus_subscribe(
-      bus: Handle,
-      sender: CString,
-      path: CString,
-      interface: CString,
-      member: CString
-  ): CUnsignedInt = extern
-  def scbus_unsubscribe(bus: Handle, id: CUnsignedInt): Unit = extern
-  @blocking def scbus_poll(bus: Handle): Handle = extern
-  def scbus_wake(bus: Handle): Unit = extern
-  def scbus_event_free(event: Handle): Unit = extern
-  def scbus_event_subscription(event: Handle): CUnsignedInt = extern
-  def scbus_event_sender(event: Handle): CString = extern
-  def scbus_event_path(event: Handle): CString = extern
-  def scbus_event_interface(event: Handle): CString = extern
-  def scbus_event_member(event: Handle): CString = extern
-  def scbus_event_body(event: Handle): Handle = extern
-  def scbus_watch(bus: Handle, name: CString): CUnsignedInt = extern
-  def g_bus_unwatch_name(id: CUnsignedInt): Unit = extern
-  def scbus_event_is_watch(event: Handle): CInt = extern
-  def scbus_dup_fd(fd: CInt): CInt = extern
-  def scbus_supports_fds(bus: Handle): CInt = extern
-  def scbus_event_fds(event: Handle): Handle = extern
   def g_unix_fd_list_new(): Handle = extern
   def g_unix_fd_list_append(list: Handle, fd: CInt, error: Ptr[Handle]): CInt =
     extern
@@ -70,35 +32,11 @@ private[scbus] object Native:
   def g_object_unref(obj: Handle): Unit = extern
   def g_variant_new_handle(index: CInt): Handle = extern
   def g_variant_get_handle(value: Handle): CInt = extern
-  def scbus_reply(event: Handle, body: Handle, fds: Handle): Unit = extern
-  def scbus_error(event: Handle, name: CString, message: CString): Unit = extern
-  @blocking def scbus_call(
-      bus: Handle,
-      destination: CString,
-      path: CString,
-      interface: CString,
-      member: CString,
-      body: Handle,
-      timeout: CInt,
-      message: Ptr[CString],
-      name: Ptr[CString],
-      outgoing: Handle,
-      incoming: Ptr[Handle]
-  ): Handle = extern
   def scbus_remap_handles(
       value: Handle,
       source: Handle,
       target: Handle
   ): Handle = extern
-  def scbus_emit(
-      bus: Handle,
-      path: CString,
-      interface: CString,
-      member: CString,
-      body: Handle,
-      fds: Handle,
-      message: Ptr[CString]
-  ): CInt = extern
   def scbus_parse(
       signature: CString,
       value: CString,
@@ -145,7 +83,58 @@ private[scbus] object Native:
   def g_variant_new_variant(value: Handle): Handle = extern
   def g_variant_new_tuple(values: Ptr[Handle], length: CSize): Handle = extern
 
+private[scbus] type Encoded = Handle
+
 private[scbus] object NativeValue:
+  inline def request(
+      address: ObjectAddress,
+      interface: String,
+      method: String,
+      inline withBus: (Handle => Handle) => Handle
+  )(inline encode: Handle): Handle = encode
+  inline def response(event: Handle)(inline encode: Handle): Handle = encode
+  inline def signal(
+      bus: Handle,
+      path: String,
+      interface: String,
+      member: String
+  )(inline encode: Handle): Handle = encode
+
+  def propertyField(body: Handle, index: Int): String =
+    this.child(body, index)(summon[Codec[String]].read)
+
+  def propertyValue(body: Handle, codec: Codec[Any], lists: MessageFDs): Any =
+    this.child(body, 2) { variant =>
+      this.child(variant, 0)(value =>
+        MessageFDs.usingLists(lists)(codec.read(value))
+      )
+    }
+
+  def propertyReply(codec: Codec[Any], value: Any, lists: MessageFDs): Handle =
+    this.release(MessageFDs.usingLists(lists)(codec.encode(value))) { encoded =>
+      this.tuple(1)(_ => this.box(encoded))
+    }
+
+  def properties(
+      fields: Vector[Property[DBusInterface]],
+      service: DBusInterface,
+      lists: MessageFDs
+  ): Handle =
+    this.tuple(1) { _ =>
+      this.dictionary { builder =>
+        fields.foreach { field =>
+          field.get.foreach { getter =>
+            val value = getter(service)
+            this.release(
+              MessageFDs.usingLists(lists)(field.codec.encode(value))
+            ) { encoded =>
+              this.addEntry(builder, field.name, encoded)
+            }
+          }
+        }
+      }
+    }
+
   def release[A](value: Handle)(use: Handle => A): A =
     try use(value)
     finally Native.g_variant_unref(value)
@@ -191,6 +180,19 @@ private[scbus] object NativeValue:
       fill(builder)
       Native.g_variant_ref_sink(Native.g_variant_builder_end(builder))
     finally Native.g_variant_builder_unref(builder)
+
+  def box(value: Handle): Handle =
+    Native.g_variant_ref_sink(Native.g_variant_new_variant(value))
+
+  def dictionary(fill: Handle => Unit): Handle =
+    val builder = Native.scbus_dict_new()
+    try
+      fill(builder)
+      Native.g_variant_ref_sink(Native.g_variant_builder_end(builder))
+    finally Native.g_variant_builder_unref(builder)
+
+  def addEntry(builder: Handle, key: String, value: Handle): Unit =
+    Zone { Native.scbus_dict_add(builder, this.cstring(key), value) }
 
   def tuple(size: Int)(encode: Int => Handle): Handle =
     val fields = if size == 0 then null else stackalloc[Handle](size)
