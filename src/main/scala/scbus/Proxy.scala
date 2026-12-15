@@ -14,14 +14,14 @@ final class RemoteProxy private[scbus] (
   private val subscriptions = mutable.ArrayBuffer.empty[Registration]
   private var closed = false
 
-  private[scbus] def add(registration: Registration): Unit = this.synchronized {
+  private[scbus] def add(registration: Registration): Unit = synchronized {
     if this.closed then
       registration.close()
       throw DBusException(DBusError.Lifecycle("The proxy is closed"))
     this.subscriptions += registration
   }
 
-  private[scbus] def requireOpen(): Unit = this.synchronized {
+  private[scbus] def requireOpen(): Unit = synchronized {
     if this.closed then
       throw DBusException(DBusError.Lifecycle("The proxy is closed"))
   }
@@ -71,7 +71,7 @@ final class RemoteProxy private[scbus] (
     )
 
   override def close(): Unit =
-    val active = this.synchronized {
+    val active = synchronized {
       this.closed = true
       val result = this.subscriptions.toVector
       this.subscriptions.clear()

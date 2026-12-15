@@ -10,18 +10,18 @@ import scala.scalanative.posix.unistd
   * Use duplicate() to keep an independent copy.
   */
 final class UnixFD private (private var descriptor: Int) extends AutoCloseable:
-  def value: Int = this.synchronized {
+  def value: Int = synchronized {
     if this.descriptor < 0 then throw new IllegalStateException("Closed UnixFD")
     this.descriptor
   }
 
-  def duplicate(): UnixFD = this.synchronized {
-    val copy = Native.scbus_dup_fd(this.value)
+  def duplicate(): UnixFD = synchronized {
+    val copy = Transport.scbus_dup_fd(this.value)
     if copy < 0 then throw new java.io.IOException("Cannot duplicate UnixFD")
     UnixFD.adopt(copy)
   }
 
-  override def close(): Unit = this.synchronized {
+  override def close(): Unit = synchronized {
     if this.descriptor >= 0 then
       val fd = this.descriptor
       this.descriptor = -1

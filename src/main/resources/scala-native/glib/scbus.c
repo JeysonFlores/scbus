@@ -2,6 +2,15 @@
 #include <gio/gio.h>
 #include <fcntl.h>
 
+int scbus_dup_fd(int fd) { return fcntl(fd, F_DUPFD_CLOEXEC, 0); }
+
+static void report(GError *error, char **message, char **name) {
+    if (!error) return;
+    if (message) *message = g_strdup(error->message);
+    if (name) *name = g_dbus_error_get_remote_error(error);
+    g_error_free(error);
+}
+
 typedef struct {
     gatomicrefcount refs;
     GMainContext *context;
@@ -49,13 +58,6 @@ void scbus_event_free(ScEvent *event) {
     g_clear_object(&event->signal_fds);
     g_clear_object(&event->invocation);
     g_free(event);
-}
-
-static void report(GError *error, char **message, char **name) {
-    if (!error) return;
-    if (message) *message = g_strdup(error->message);
-    if (name) *name = g_dbus_error_get_remote_error(error);
-    g_error_free(error);
 }
 
 /* GDBus matches signals by sender, path, interface and member, but passes
@@ -287,8 +289,6 @@ const char *scbus_event_interface(ScEvent *event) { return event->interface; }
 const char *scbus_event_member(ScEvent *event) { return event->member; }
 GVariant *scbus_event_body(ScEvent *event) { return event->body; }
 
-int scbus_dup_fd(int fd) { return fcntl(fd, F_DUPFD_CLOEXEC, 0); }
-
 int scbus_supports_fds(ScBus *bus) {
     return (g_dbus_connection_get_capabilities(bus->bus) &
             G_DBUS_CAPABILITY_FLAGS_UNIX_FD_PASSING) != 0;
@@ -335,6 +335,8 @@ int scbus_emit(ScBus *bus, const char *path, const char *interface,
     report(error, message, NULL);
     return sent;
 }
+
+void scbus_unwatch(ScBus *bus, guint id) { g_bus_unwatch_name(id); }
 
 GVariant *scbus_parse(const char *signature, const char *value, char **message) {
     GError *error = NULL;
